@@ -2968,7 +2968,7 @@ impl Shadow {
                 };
                 let at = at + first;
                 crate::host::shaders_write(start + at, &title[..n.min(title.len())]);
-                crate::watch::writing(start + at, n);
+                crate::watch::writing_own_fallback(start + at, n);
                 // Only the GPU's bytes (upstream #2009): the rest of the
                 // stretch is the title's as read, and a title write landing
                 // there since stays.
@@ -3073,7 +3073,7 @@ impl Shadow {
             crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true, false);
             return n;
         }
-        crate::watch::writing(start + at, n);
+        crate::watch::writing_own_fallback(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "pc relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false, false);
@@ -3389,7 +3389,6 @@ impl Shadow {
                 stale_pages_in(base, &copied, a, e, &written)
             };
             for page in stale {
-                crate::backreads::demote_page(page, crate::backreads::DemoteReason::CpuWrite);
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
                     continue;
@@ -3420,6 +3419,9 @@ impl Shadow {
                     if runs.len() > *runs_left {
                         return true;
                     }
+                    if !runs.is_empty() {
+                        crate::backreads::demote_page(page, crate::backreads::DemoteReason::UnderWrite);
+                    }
                     *runs_left -= runs.len();
                     for (r, m) in runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
@@ -3435,7 +3437,11 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
+                    let runs = changed_runs(title, held);
+                    if !runs.is_empty() {
+                        crate::backreads::demote_page(page, crate::backreads::DemoteReason::UnderWrite);
+                    }
+                    for (r, m) in runs {
                         // SAFETY: inside the copy's mapping. The card may be
                         // writing the copy beside these bytes; they are
                         // written here and nothing around them.
@@ -3605,10 +3611,8 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
-                if *at != 0 && write > *at {
-                    force_full |=
-                        crate::backreads::demote_page(page, crate::backreads::DemoteReason::CpuWrite);
-                }
+                let real_write = crate::watch::last_real_write(page);
+                force_full |= crate::backreads::on_copy_stale(page, self.id, *at, write, real_write);
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -3872,7 +3876,7 @@ impl Shadow {
             }
             if differs != 0 {
                 crate::host::shaders_write(start + at, &title[..]);
-                crate::watch::writing(start + at, n);
+                crate::watch::writing_own_fallback(start + at, n);
                 merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card");
                 crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
                 written = n;
@@ -3960,7 +3964,7 @@ impl Shadow {
             crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true, true);
             return n;
         }
-        crate::watch::writing(start + at, n);
+        crate::watch::writing_own_fallback(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false, true);

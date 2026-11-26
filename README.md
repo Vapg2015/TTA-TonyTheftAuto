@@ -105,31 +105,32 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   `title_memory_committed(at, len)` without polluting `g.viewed`. In an 18.4-minute live run on
   i7-12700KF + RTX 4070 12 GB: **0 redundant Windows queries vs 42,487,285 cache hits (100.00%)**.
 - **Per-64 KiB-page adaptive selective copy-back (`backreads.rs`, `shadow.rs`, `host.rs`,
-  `inplace.rs`):**
+  `watch.rs`, `inplace.rs`) — opt-in / experimental:**
   Enabled `backreads` in all Windows builds and implemented per-64 KiB-page opt-in
   `VICTORY_SELECTIVE_BACK=1|alt` (`SelectivePageMap`, `skip_guard` in `relay_card_back` and
-  `relay_card_inflight`), motivated by the initial live run showing that 60.3 MB/frame (45.4
-  ms/frame) of copy-back lives inside shared 24–174 MiB heaps where whole-buffer policies stayed
-  pinned to `AlwaysCopyBack`. Individual 64 KiB pages that complete clean `own == true`
-  working-set probes (0 touched 4 KiB pages across 32 looks / 16 frames) promote to `GpuOnly` and
-  skip PCIe fetch + CPU merge, with instant per-page demotion on `CpuWrite` (`copy_stale` /
-  `merge_under_writes`), `LayerRead` (`touched`), `Overlap` (`lookup` / `loose` / mismatched owner),
-  and batched working-set sentinel checks (`line`, with automatic re-trim across `=alt` flips).
+  `relay_card_inflight`), with real-write tracking (`real_written`, `g.opened`,
+  `writing_own_fallback`, `on_copy_stale`) and atomic `TRACKED` bitmap rebuild. Live diagnostics
+  across 5 runs confirmed 420 page promotions (`stale_w` reduced from 2,317 to 29, only 17 real CPU
+  reads), but 411/420 were later demoted by `layer` (dynamic overlapping views / texture reads
+  during scene transitions, causing a mild transient artifact when skipping without synchronous
+  VRAM→RAM flush) and `VICTORY_BACK_READS=1` revealed ~49% (~24.5 MB/frame) of copy-back resides
+  in private `MEM_WRITE_WATCH` heaps (`own == false`) that bounce back through `GetWriteWatch`.
+  Accordingly, `VICTORY_SELECTIVE_BACK` remains **off by default (opt-in / experimental)** while
+  Phase 3 and Phase 4 target higher-leverage deterministic wins.
 - **Intel i7-12700KF (8P/16T + 4E) hybrid thread affinity & DirectStorage sizing
   (`framelog.rs`, `spread.rs`, `dstorage.rs`) — verified live:**
   Lowered `VICTORY_SLOW_CORES_MIN` default from 8 to **4** and sized DirectStorage workers 1:1 to
   `slow_cores` (`4` workers on 4 E-cores with `VICTORY_DISK_CORES=slow`, override via
-  `VICTORY_DISK_WORKERS=<N>`). Verified live over 18.4 minutes: `workers=4 slow_cores=4 ok=true`,
-  and slow-core leakage was **0/925** render, **0/10,051** submit, **0/98,383** recording (**0.00%**).
-- **Phase 1 stability also empirically confirmed in the same 18.4-minute live session:**
-  0 errors, 0 driver events, 0 device losses across 138,353 texture copies created, 124,836 evicted
-  (31,128 MB freed), 2,432 `texback` read-backs landed, and VRAM steady at 9,708 / 10,873 MB.
-- **Added 12 Phase 2 tests (8 unit tests across `victory-gpu` / `victory-hle` + 4 integration
-  tests in `tests/phase2_submit_and_threads.rs`, workspace total: 614 passed, 0 failed, 12
+  `VICTORY_DISK_WORKERS=<N>`). Verified live across 5 runs: `workers=4 slow_cores=4 ok=true`,
+  and slow-core leakage was **0.00%** across all measured render/submit/recording samples.
+- **Phase 1 stability also empirically confirmed across all 5 live sessions (~35+ min total):**
+  0 errors, 0 panics, 0 driver events, 0 device losses (in the 18.4-min session: 138,353 texture
+  copies created, 124,836 evicted / 31,128 MB freed, 2,432 `texback` read-backs, VRAM steady at
+  9,708 / 10,873 MB).
+- **Added 16 Phase 2 tests (12 unit tests across `victory-gpu` / `victory-hle` + 4 integration
+  tests in `tests/phase2_submit_and_threads.rs`, workspace total: 618 passed, 0 failed, 12
   ignored)** and documented live metrics + architecture in
-  `plans/documentacao/otimizacao-submit-thread-e-copyback.md`. `[INCERTEZA: live A/B frame-time
-  gain of the 64 KiB page-granularity selective copy-back upgrade remains to be measured in the
-  follow-up confirmation run.]`
+  `plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
 
 ### Newest (2026-11-25, night UTC)
 

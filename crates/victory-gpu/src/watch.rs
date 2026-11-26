@@ -59,6 +59,9 @@ struct Journal {
     asked: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Page number → the asking that last found a real title/kernel write
+    /// (excludes our own [`wrote_own`] view copy-back).
+    real_written: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -75,6 +78,7 @@ struct Journal {
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    real_written: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -276,6 +280,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.written.insert(page, now);
+        j.real_written.insert(page, now);
     }
 }
 
@@ -311,6 +316,18 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
 /// never). Read only, for `crate::backreads`.
 pub(crate) fn stamp(page: usize) -> u64 {
     JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).written.get(&page).copied().unwrap_or(0)
+}
+
+/// The asking that last found a real title/kernel write on 64 KiB `page`
+/// (0: never; excludes our own [`wrote_own`] view copy-back).
+pub(crate) fn last_real_write(page: usize) -> u64 {
+    JOURNAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .real_written
+        .get(&page)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
@@ -367,6 +384,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     for k in 0..count {
         let page = j.found[k] / PAGE;
         j.written.insert(page, now);
+        j.real_written.insert(page, now);
     }
     true
 }
@@ -440,19 +458,19 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     if failed && !known_view && guarded {
         failed_asking(first * PAGE, last * PAGE);
     }
-    let guarded = if failed {
+    let (guarded_all, guarded_real) = if failed {
         count = 0;
         if !guarded {
             return None;
         }
         #[cfg(feature = "diagnostics")]
         let guarding = std::time::Instant::now();
-        let written = guard(first * PAGE, last * PAGE);
+        let written = guard_parts(first * PAGE, last * PAGE);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
         written?
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     #[cfg(feature = "diagnostics")]
     {
@@ -463,9 +481,12 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
+    let kernel_pages: Vec<usize> = j.found[..count].iter().map(|&at| at / PAGE).collect();
+    for page in kernel_pages.iter().copied().chain(guarded_all) {
         j.written.insert(page, now);
+    }
+    for page in kernel_pages.into_iter().chain(guarded_real) {
+        j.real_written.insert(page, now);
     }
     Some((
         now,
@@ -587,6 +608,11 @@ struct Guards {
     /// With [`absent_once`]: for blocks of `absent`, when ([`guard_ms`])
     /// Windows last said they are uncommitted.
     verified: BTreeMap<usize, u64>,
+    /// Guarded blocks opened by a real write fault (`on_write`), kernel write
+    /// (`writing`), or DirectStorage page write (`title_memory_written`) and
+    /// not yet drained by `guard_at_parts`. Distinguishes genuine CPU/runtime
+    /// writes from first-time guarding or alias registration.
+    opened: BTreeSet<usize>,
 }
 
 /// Whether a block once guarded stays known as view memory while its
@@ -637,6 +663,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     aliased: BTreeSet::new(),
     viewed: BTreeSet::new(),
     verified: BTreeMap::new(),
+    opened: BTreeSet::new(),
 });
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -760,12 +787,14 @@ fn guard_ms() -> u64 {
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
-/// they were last guarded (all of a block's pages), guarding them again
-/// before the caller copies them. `None` if the memory is not a view.
-fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+/// they were last guarded (all of a block's pages), plus the subset that were
+/// genuinely opened by a write fault or kernel/runtime write (excluding
+/// first-time guarding or alias setup), guarding them again before the caller
+/// copies them. `None` if the memory is not a view.
+fn guard_parts(start: usize, end: usize) -> Option<(Vec<usize>, Vec<usize>)> {
     let keep = if absent_once() { absent_keep_ms() } else { 0 };
     let now = if keep != 0 && keep != ABSENT_EVENT_ONLY { guard_ms() } else { 0 };
-    let written = guard_at(start, end, now, keep);
+    let written = guard_at_parts(start, end, now, keep);
     // Always on: the counts every 65,536 askings (in turn they are said
     // at each change).
     if absent_mode() == 1 {
@@ -786,11 +815,24 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     written
 }
 
+/// For view memory: all blocks to copy (`guard_parts().map(|(all, _)| all)`).
+#[cfg(test)]
+fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard_parts(start, end).map(|(all, _)| all)
+}
+
+/// [`guard`] at the moment `now` ([`guard_ms`]), returning all blocks to copy.
+#[cfg(test)]
+fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>> {
+    guard_at_parts(start, end, now, keep).map(|(all, _)| all)
+}
+
 /// [`guard`] at the moment `now` ([`guard_ms`]). `keep`: for how many
 /// milliseconds a block Windows said is uncommitted is not asked about
 /// again ([`absent_once`]); `0`: asked at every asking; [`ABSENT_EVENT_ONLY`]:
 /// cached until invalidated by a mapping/commit event.
-fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>> {
+/// Returns `(all_written_pages, real_written_pages)`.
+fn guard_at_parts(start: usize, end: usize, now: u64, keep: u64) -> Option<(Vec<usize>, Vec<usize>)> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -810,6 +852,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
     install();
     let mut g = guards();
     let mut written = Vec::new();
+    let mut real_written = Vec::new();
     let mut run: Option<usize> = None;
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // The range's clean blocks, in order: read off the set in one pass,
@@ -820,7 +863,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
     let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
     if clean.len() == last - first {
         // Nothing written, mapped or new since the range was last taken.
-        return Some(written);
+        return Some((written, real_written));
     }
     let mut next_clean = 0;
     let mut uncommitted_until = first;
@@ -858,6 +901,9 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
         }
         if open {
             written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+            if g.opened.remove(&block) {
+                real_written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+            }
             if g.protected.contains(&block) {
                 // Written through the runtime, still read-only.
                 g.clean.insert(block);
@@ -870,7 +916,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
             protect(&mut g, from, block, now, keep);
         }
     }
-    Some(written)
+    Some((written, real_written))
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -1061,12 +1107,16 @@ fn uncommitted_end(block: usize) -> usize {
 }
 
 /// Gives write access back to the guarded blocks of `[start, end)` and
-/// notes them written; true if any was guarded. The same physical pages at
-/// every other view of them are opened too: the write that faulted (or is
-/// ours, `crate::host::copy_mapped`) goes through one view, and every
-/// guard over the pages must copy them again.
+/// notes them written (recording them in `g.opened` as genuine writes); true
+/// if any was guarded. The same physical pages at every other view of them are
+/// opened too: the write that faulted (or is ours, `crate::host::copy_mapped`)
+/// goes through one view, and every guard over the pages must copy them again.
 fn open(g: &mut Guards, start: usize, end: usize) -> bool {
-    let any = open_here(g, start, end);
+    open_with_dirty(g, start, end, true)
+}
+
+fn open_with_dirty(g: &mut Guards, start: usize, end: usize, record_dirty: bool) -> bool {
+    let any = open_here(g, start, end, record_dirty);
     if start >= end || g.aliased.is_empty() {
         return any;
     }
@@ -1074,7 +1124,7 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     for block in aliased {
         g.aliased.remove(&block);
         for alias in crate::inplace::pages_of(block * BLOCK) {
-            if alias / BLOCK != block && open_here(g, alias, alias.saturating_add(BLOCK)) {
+            if alias / BLOCK != block && open_here(g, alias, alias.saturating_add(BLOCK), record_dirty) {
                 #[cfg(feature = "diagnostics")]
                 ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1085,7 +1135,9 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 }
 
 /// [`open`] for one range, without the other views of its pages.
-fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
+/// `record_dirty`: when `true`, opened blocks are recorded in `g.opened` so
+/// `guard_at_parts` reports them as genuine writes (`real_written`).
+fn open_here(g: &mut Guards, start: usize, end: usize, record_dirty: bool) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     let blocks: Vec<usize> = g
         .protected
@@ -1095,6 +1147,9 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
     for &block in &blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
+        if record_dirty {
+            g.opened.insert(block);
+        }
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
@@ -1107,11 +1162,23 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    writing_inner(at, len, true);
+}
+
+/// Like [`writing`], for our own shader copy-back fallback (`write_mapped`
+/// when `put_back_own` is momentarily unavailable, e.g. during a concurrent
+/// remap): opens the guards so the kernel write succeeds and other copies
+/// refresh, without classifying our own copy-back as a real title CPU write.
+pub(crate) fn writing_own_fallback(at: usize, len: usize) {
+    writing_inner(at, len, false);
+}
+
+fn writing_inner(at: usize, len: usize, record_dirty: bool) {
     // The length is the title's (`fread`'s size times count, saturated).
     {
         let mut g = guards();
         let end = at.saturating_add(len);
-        open(&mut g, at, end);
+        open_with_dirty(&mut g, at, end, record_dirty);
         let absent: Vec<usize> = g.absent.range(at / BLOCK..end.div_ceil(BLOCK)).copied().collect();
         for block in absent {
             g.absent.remove(&block);
@@ -1219,7 +1286,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     }
     let mut g = guards();
     for &(at, n) in &ranges {
-        if open_here(&mut g, at, at.saturating_add(n)) {
+        if open_here(&mut g, at, at.saturating_add(n), false) {
             #[cfg(feature = "diagnostics")]
             ALIASES[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1307,10 +1374,14 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         g.absent.remove(&block);
         g.verified.remove(&block);
     }
-    let blocks: Vec<usize> = g.protected.range(range).copied().collect();
+    let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
     for block in blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
+    }
+    let opened: Vec<usize> = g.opened.range(range).copied().collect();
+    for block in opened {
+        g.opened.remove(&block);
     }
     let aliased: Vec<usize> = g.aliased.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).copied().collect();
     for block in aliased {
@@ -2078,6 +2149,86 @@ mod tests {
         let fake_block = (usize::MAX / BLOCK) - 4;
         title_memory_committed(fake_block * BLOCK, BLOCK);
         assert!(!guards().viewed.contains(&fake_block));
+    }
+
+    #[test]
+    fn last_real_write_ignores_repeated_put_back_own_and_tracks_real_writes() {
+        let page = (usize::MAX / PAGE) - 9;
+        let alias = page - 1;
+        let base_real = last_real_write(page);
+        let (_, own1) = wrote_own(page, &[alias]);
+        let (_, own2) = wrote_own(page, &[alias]);
+        assert!(own2 > own1);
+        assert_eq!(stamp(page), own2);
+        // Repeated `wrote_own` calls must never advance `last_real_write`.
+        assert_eq!(last_real_write(page), base_real);
+        assert_eq!(last_real_write(alias), 0);
+
+        // A real write advances both `stamp` and `last_real_write`.
+        let later = {
+            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            j.asked += 1;
+            let n = j.asked;
+            j.written.insert(page, n);
+            j.real_written.insert(page, n);
+            n
+        };
+        assert_eq!(stamp(page), later);
+        assert_eq!(last_real_write(page), later);
+    }
+
+    #[test]
+    fn first_time_guarding_does_not_report_real_write_until_fault_or_open() {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        const PAGE_READWRITE_SEC: u32 = 0x04;
+        // SAFETY: anonymous 64 KiB section mapped and unmapped inside this test.
+        let section: HANDLE = unsafe {
+            CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE_SEC,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: valid section handle.
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, BLOCK) };
+        assert!(!view.Value.is_null());
+        let start = view.Value as usize;
+        let page = start / PAGE;
+
+        // First-time guarding returns `page` in `all` (to initialize host copies)
+        // but NOT in `real_written` (no CPU write happened).
+        let (all, real) = guard_at_parts(start, start + BLOCK, 0, 0).expect("view guarded");
+        assert_eq!(all, vec![page]);
+        assert!(real.is_empty(), "first-time guard must not classify as real CPU write");
+
+        // Our own copy-back fallback (`writing_own_fallback`) opens the guard
+        // for `write_mapped`, so `all` refreshes, without classifying as a real CPU write.
+        writing_own_fallback(start, BLOCK);
+        let (all_fb, real_fb) = guard_at_parts(start, start + BLOCK, 0, 0).expect("view re-guarded");
+        assert_eq!(all_fb, vec![page]);
+        assert!(real_fb.is_empty(), "copy-back fallback must not classify as real CPU write");
+
+        // A real CPU write faults into `on_write`, opening the guard and recording `g.opened`.
+        // SAFETY: mapped read-write view guarded by our vectored handler.
+        unsafe { std::ptr::write_volatile(start as *mut u8, 0x5a) };
+        let (all2, real2) = guard_at_parts(start, start + BLOCK, 0, 0).expect("view re-guarded");
+        assert_eq!(all2, vec![page]);
+        assert_eq!(real2, vec![page], "CPU write fault must be reported in real_written");
+
+        // Clean up guard state before unmapping.
+        title_memory_remapped(start, BLOCK);
+        // SAFETY: view and section created above.
+        unsafe {
+            UnmapViewOfFile(view);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
     }
 }
 

@@ -80,9 +80,12 @@ const WHO: usize = 7;
 
 /// Bitmask of layer readers that prove an external consumer (another host copy,
 /// title `CopyBufferRegion`/`Fill`, unhooked read, or old-style store) touched
-/// the page's title memory.
+/// the page's title memory. Note: `UNDER` (`Shadow::merge_under_writes`) is
+/// intentionally excluded because it scans hundreds of stale-timestamp pages
+/// per frame with 0 changed bytes; actual CPU modifications found there demote
+/// the page directly via [`demote_page`] (`DemoteReason::CpuWrite`).
 const EXTERNAL_LAYER_MASK: u8 =
-    (1 << REFRESH_OTHER) | (1 << UNDER) | (1 << TITLE_COPY) | (1 << STORE) | (1 << OTHER);
+    (1 << REFRESH_OTHER) | (1 << TITLE_COPY) | (1 << STORE) | (1 << OTHER);
 
 /// Copy-back policy for a tracked 64 KiB title memory page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +226,8 @@ struct PageEntry {
     decision: SelectiveDecision,
     sentinel: Option<SentinelStretch>,
     needs_trim: bool,
+    started_stamp: u64,
+    promoted_stamp: u64,
 }
 
 /// Deterministic per-64 KiB-page selective copy-back coordinator.
@@ -293,6 +298,17 @@ impl SelectivePageMap {
         obs: BackObservation,
         sentinel: Option<SentinelStretch>,
     ) -> PageTransition {
+        self.observe_page_with_sentinel_and_stamp(page, owner_id, obs, sentinel, 0)
+    }
+
+    pub(crate) fn observe_page_with_sentinel_and_stamp(
+        &mut self,
+        page: usize,
+        owner_id: u64,
+        obs: BackObservation,
+        sentinel: Option<SentinelStretch>,
+        stamp: u64,
+    ) -> PageTransition {
         let promote_looks = self.promote_looks;
         let promote_frames = self.promote_frames;
         let entry = self.entries.entry(page).or_insert_with(|| PageEntry {
@@ -300,6 +316,8 @@ impl SelectivePageMap {
             decision: SelectiveDecision::new(promote_looks, promote_frames),
             sentinel: None,
             needs_trim: false,
+            started_stamp: stamp,
+            promoted_stamp: 0,
         });
         // Two different host copies writing the same 64 KiB title page must
         // stay coherent through title memory: pin permanently to AlwaysCopyBack.
@@ -335,6 +353,7 @@ impl SelectivePageMap {
         }
         if prev != BackPolicy::GpuOnly && next == BackPolicy::GpuOnly {
             entry.needs_trim = true;
+            entry.promoted_stamp = stamp;
             PageTransition::Promoted
         } else if prev == BackPolicy::GpuOnly && next == BackPolicy::AlwaysCopyBack {
             PageTransition::DemotedTouch
@@ -343,29 +362,92 @@ impl SelectivePageMap {
         }
     }
 
-    /// Permanently demotes `page` (if tracked) to [`BackPolicy::AlwaysCopyBack`].
-    /// Returns `true` if `page` was previously [`BackPolicy::GpuOnly`].
-    pub fn demote_page(&mut self, page: usize) -> bool {
+    /// Evaluates a `Shadow::copy_stale` refresh on `page` (`*at == 0 || write > *at`).
+    /// Returns `(was_gpu_only, pinned_observing, reason)`.
+    ///
+    /// - For `Observing`: only pins when the owning copy sees a real write strictly
+    ///   newer than `started_stamp` (ignoring stale partial-refresh timestamps from
+    ///   before observation began and deferring other-copy reads to `REFRESH_OTHER`).
+    /// - For `GpuOnly`: demotes (forcing a full upload) on any overlap, first-time
+    ///   refresh (`at_stamp == 0`), or post-promotion write (`write_stamp` or
+    ///   `real_write_stamp > promoted_stamp`).
+    pub(crate) fn on_copy_stale_status(
+        &mut self,
+        page: usize,
+        caller_id: u64,
+        at_stamp: u64,
+        write_stamp: u64,
+        real_write_stamp: u64,
+    ) -> (bool, bool, Option<DemoteReason>) {
         let Some(entry) = self.entries.get_mut(&page) else {
-            return false;
+            return (false, false, None);
         };
+        match entry.decision.policy() {
+            BackPolicy::AlwaysCopyBack => (false, false, None),
+            BackPolicy::GpuOnly => {
+                let reason = if caller_id != entry.owner_id {
+                    Some(DemoteReason::Overlap)
+                } else if at_stamp == 0
+                    || real_write_stamp > entry.promoted_stamp
+                    || write_stamp > entry.promoted_stamp
+                {
+                    Some(DemoteReason::CpuWrite)
+                } else {
+                    None
+                };
+                if reason.is_some() {
+                    let was_gpu_only = entry.decision.demote();
+                    entry.sentinel = None;
+                    entry.needs_trim = false;
+                    (was_gpu_only, false, reason)
+                } else {
+                    (false, false, None)
+                }
+            }
+            BackPolicy::Observing => {
+                if caller_id == entry.owner_id && real_write_stamp > entry.started_stamp {
+                    entry.decision.demote();
+                    entry.sentinel = None;
+                    entry.needs_trim = false;
+                    (false, true, Some(DemoteReason::CpuWrite))
+                } else {
+                    (false, false, None)
+                }
+            }
+        }
+    }
+
+    /// Permanently demotes `page` (if tracked) to [`BackPolicy::AlwaysCopyBack`].
+    /// Returns `(was_gpu_only, was_observing)`.
+    pub(crate) fn demote_page_status(&mut self, page: usize) -> (bool, bool) {
+        let Some(entry) = self.entries.get_mut(&page) else {
+            return (false, false);
+        };
+        let was_observing = entry.decision.policy() == BackPolicy::Observing;
         let was_gpu_only = entry.decision.demote();
         entry.sentinel = None;
         entry.needs_trim = false;
-        was_gpu_only
+        (was_gpu_only, was_observing)
+    }
+
+    /// Permanently demotes `page` (if tracked) to [`BackPolicy::AlwaysCopyBack`].
+    /// Returns `true` if `page` was previously [`BackPolicy::GpuOnly`].
+    pub fn demote_page(&mut self, page: usize) -> bool {
+        self.demote_page_status(page).0
     }
 
     /// Demotes all tracked pages in `[first_page, last_page]` whose owner differs
-    /// from `exclude_owner`. Returns the pages that were [`BackPolicy::GpuOnly`].
-    pub fn demote_range_except(
+    /// from `exclude_owner`. Returns `(demoted_gpu_only, demoted_observing_count)`.
+    pub(crate) fn demote_range_except_status(
         &mut self,
         first_page: usize,
         last_page: usize,
         exclude_owner: u64,
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, u64) {
         let mut demoted_gpu_only = Vec::new();
+        let mut demoted_observing = 0u64;
         if self.entries.is_empty() || first_page > last_page {
-            return demoted_gpu_only;
+            return (demoted_gpu_only, 0);
         }
         let span = last_page - first_page + 1;
         if span <= self.entries.len() {
@@ -373,6 +455,9 @@ impl SelectivePageMap {
                 if let Some(entry) = self.entries.get_mut(&page)
                     && entry.owner_id != exclude_owner
                 {
+                    if entry.decision.policy() == BackPolicy::Observing {
+                        demoted_observing += 1;
+                    }
                     if entry.decision.demote() {
                         demoted_gpu_only.push(page);
                     }
@@ -383,6 +468,9 @@ impl SelectivePageMap {
         } else {
             for (&page, entry) in &mut self.entries {
                 if page >= first_page && page <= last_page && entry.owner_id != exclude_owner {
+                    if entry.decision.policy() == BackPolicy::Observing {
+                        demoted_observing += 1;
+                    }
                     if entry.decision.demote() {
                         demoted_gpu_only.push(page);
                     }
@@ -391,7 +479,18 @@ impl SelectivePageMap {
                 }
             }
         }
-        demoted_gpu_only
+        (demoted_gpu_only, demoted_observing)
+    }
+
+    /// Demotes all tracked pages in `[first_page, last_page]` whose owner differs
+    /// from `exclude_owner`. Returns the pages that were [`BackPolicy::GpuOnly`].
+    pub fn demote_range_except(
+        &mut self,
+        first_page: usize,
+        last_page: usize,
+        exclude_owner: u64,
+    ) -> Vec<usize> {
+        self.demote_range_except_status(first_page, last_page, exclude_owner).0
     }
 
     /// Removes all pages owned by `owner_id` (when that `Shadow` copy drops).
@@ -463,10 +562,10 @@ impl SelectivePageMap {
         }
     }
 
-    fn gpu_only_pages(&self) -> impl Iterator<Item = usize> + '_ {
+    fn active_pages(&self) -> impl Iterator<Item = usize> + '_ {
         self.entries
             .iter()
-            .filter(|(_, e)| e.decision.policy() == BackPolicy::GpuOnly)
+            .filter(|(_, e)| e.decision.policy() != BackPolicy::AlwaysCopyBack)
             .map(|(&p, _)| p)
     }
 }
@@ -595,6 +694,14 @@ pub(crate) fn skip_guard() -> Option<RwLockReadGuard<'static, HashMap<usize, u64
 /// `[0] skipped_pieces, [1] skipped_bytes, [2] promoted, [3] demoted_read,
 ///  [4] demoted_write, [5] demoted_layer, [6] demoted_overlap`.
 static SELECTIVE_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Diagnostic observation & pin breakdown (for `Observing -> AlwaysCopyBack`
+/// and observation outcomes):
+/// `[0] obs_clean, [1] obs_unv_layer, [2] obs_unv_nolook,
+///  [3] pin_written, [4] pin_refother, [5] pin_copy, [6] pin_store,
+///  [7] pin_other, [8] pin_cpu_read, [9] pin_stale_write, [10] pin_overlap,
+///  [11] pin_under_write`.
+static SELECTIVE_DIAG: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
 pub(crate) fn note_skipped(bytes: u64) {
     SELECTIVE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -749,6 +856,7 @@ pub(crate) fn reading_as(who: u8, copy: u64) -> Option<Scope> {
 pub(crate) enum DemoteReason {
     CpuRead,
     CpuWrite,
+    UnderWrite,
     LayerRead,
     Overlap,
 }
@@ -759,11 +867,21 @@ fn bump_demote(reason: DemoteReason, count: u64) {
     }
     let idx = match reason {
         DemoteReason::CpuRead => 3,
-        DemoteReason::CpuWrite => 4,
+        DemoteReason::CpuWrite | DemoteReason::UnderWrite => 4,
         DemoteReason::LayerRead => 5,
         DemoteReason::Overlap => 6,
     };
     SELECTIVE_STATS[idx].fetch_add(count, Ordering::Relaxed);
+}
+
+fn pin_diag_index(reason: DemoteReason) -> usize {
+    match reason {
+        DemoteReason::CpuRead => 8,
+        DemoteReason::CpuWrite => 9,
+        DemoteReason::UnderWrite => 11,
+        DemoteReason::LayerRead => 7,
+        DemoteReason::Overlap => 10,
+    }
 }
 
 fn remove_gpu_only_batch(pages: &[usize]) {
@@ -776,6 +894,45 @@ fn remove_gpu_only_batch(pages: &[usize]) {
     }
 }
 
+/// Called from `Shadow::copy_stale` whenever a page is about to be refreshed
+/// (`*at == 0 || write > *at`). Returns `true` if `page` was `GpuOnly` and
+/// demoted (so the caller forces a full upload instead of `copy_changed`).
+pub(crate) fn on_copy_stale(
+    page: usize,
+    caller_id: u64,
+    at_stamp: u64,
+    write_stamp: u64,
+    real_write_stamp: u64,
+) -> bool {
+    if !selective_enabled() || !marked(page) {
+        return false;
+    }
+    let (was_gpu_only, pinned_obs, reason) = {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else {
+            return false;
+        };
+        let status = s
+            .pages
+            .on_copy_stale_status(page, caller_id, at_stamp, write_stamp, real_write_stamp);
+        if status.0 {
+            gpu_only_map()
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&page);
+        }
+        status
+    };
+    if let Some(reason) = reason {
+        if was_gpu_only {
+            bump_demote(reason, 1);
+        } else if pinned_obs {
+            SELECTIVE_DIAG[pin_diag_index(reason)].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    was_gpu_only
+}
+
 /// Permanently demotes 64 KiB title `page` to `AlwaysCopyBack`.
 /// Returns `true` if `page` was previously `GpuOnly` (indicating that the
 /// caller's CPU staging buffer for `page` may lag VRAM and needs a full copy).
@@ -783,19 +940,21 @@ pub(crate) fn demote_page(page: usize, reason: DemoteReason) -> bool {
     if !selective_enabled() {
         return false;
     }
-    let was_gpu_only = {
+    let (was_gpu_only, was_observing) = {
         let mut guard = state();
         let Some(s) = guard.as_mut() else {
             return false;
         };
-        let was = s.pages.demote_page(page);
-        if was {
+        let status = s.pages.demote_page_status(page);
+        if status.0 {
             gpu_only_map().write().unwrap_or_else(|e| e.into_inner()).remove(&page);
         }
-        was
+        status
     };
     if was_gpu_only {
         bump_demote(reason, 1);
+    } else if was_observing {
+        SELECTIVE_DIAG[pin_diag_index(reason)].fetch_add(1, Ordering::Relaxed);
     }
     was_gpu_only
 }
@@ -813,16 +972,19 @@ pub(crate) fn demote_pages_in_range(
     }
     let first = start as usize / PAGE;
     let last = (start.saturating_add(len) as usize).saturating_sub(1) / PAGE;
-    let demoted = {
+    let (demoted, pinned_obs) = {
         let mut guard = state();
         let Some(s) = guard.as_mut() else {
             return;
         };
-        let list = s.pages.demote_range_except(first, last, exclude_owner);
+        let (list, obs) = s.pages.demote_range_except_status(first, last, exclude_owner);
         remove_gpu_only_batch(&list);
-        list.len() as u64
+        (list.len() as u64, obs)
     };
     bump_demote(reason, demoted);
+    if pinned_obs > 0 {
+        SELECTIVE_DIAG[pin_diag_index(reason)].fetch_add(pinned_obs, Ordering::Relaxed);
+    }
 }
 
 /// Removes all selective page entries owned by a dropped card-resident `Shadow`.
@@ -905,7 +1067,7 @@ fn trim(shown: &[usize], from: usize, to: usize) -> bool {
 fn judge(seen: &Seen) -> Judged {
     let written = seen.own
         && seen.clean
-        && (!crate::watch::clean(seen.page) || crate::watch::stamp(seen.page) > seen.stamp);
+        && (!crate::watch::clean(seen.page) || crate::watch::last_real_write(seen.page) > seen.stamp);
     let looked = if seen.trimmed {
         match crate::watch::title_memory_reading_now() {
             Some(_still) => valid(seen),
@@ -917,26 +1079,38 @@ fn judge(seen: &Seen) -> Judged {
     Judged { written, looked, busy: seen.trimmed && looked.is_none() }
 }
 
-fn classify_observation(seen: &Seen, judged: &Judged) -> BackObservation {
-    let external_layer = seen.layer & EXTERNAL_LAYER_MASK != 0;
-    if judged.written || external_layer {
-        return BackObservation::ExternalTouch;
+fn classify_observation(seen: &Seen, judged: &Judged) -> (BackObservation, Option<usize>) {
+    let external_layer = seen.layer & EXTERNAL_LAYER_MASK;
+    if judged.written {
+        return (BackObservation::ExternalTouch, Some(3));
+    }
+    if external_layer != 0 {
+        let idx = if external_layer & (1 << REFRESH_OTHER) != 0 {
+            4
+        } else if external_layer & (1 << TITLE_COPY) != 0 {
+            5
+        } else if external_layer & (1 << STORE) != 0 {
+            6
+        } else {
+            7
+        };
+        return (BackObservation::ExternalTouch, Some(idx));
     }
     if !seen.own {
-        return BackObservation::Unverified;
+        return (BackObservation::Unverified, Some(2));
     }
     match judged.looked {
-        Some((0, _)) => BackObservation::CleanOwn { frame: seen.frame },
+        Some((0, _)) => (BackObservation::CleanOwn { frame: seen.frame }, Some(0)),
         Some((_, _)) if seen.layer != 0 => {
-            // Self-MERGE or self-REFRESH touched the working set; we cannot
-            // distinguish whether the title CPU also read it, so stay neutral.
-            BackObservation::Unverified
+            // Self-MERGE, self-REFRESH, or zero-change UNDER touched the working
+            // set; stay neutral without promoting or pinning.
+            (BackObservation::Unverified, Some(1))
         }
         Some((_, _)) => {
             // Working-set bit set with no layer reader and no write -> title CPU read.
-            BackObservation::ExternalTouch
+            (BackObservation::ExternalTouch, Some(8))
         }
-        None => BackObservation::Unverified,
+        None => (BackObservation::Unverified, Some(2)),
     }
 }
 
@@ -983,8 +1157,21 @@ fn tally(s: &mut State, seen: &Seen, judged: &Judged, how: u8) {
             }
         });
     }
-    if selective_enabled() && how != 2 && seen.carded && seen.copy.1 >= selective_min_bytes() {
-        let obs = classify_observation(seen, judged);
+    if selective_enabled() && how != 2 && seen.carded && seen.own && seen.copy.1 >= selective_min_bytes() {
+        let (obs, diag_idx) = classify_observation(seen, judged);
+        let was_observing = s.pages.page_state(seen.page).is_none_or(|(_, p)| p == BackPolicy::Observing);
+        let owner_conflict = s
+            .pages
+            .page_state(seen.page)
+            .is_some_and(|(owner, p)| owner != seen.id && p == BackPolicy::Observing);
+        if let Some(idx) = diag_idx
+            && (idx <= 2 || (was_observing && !owner_conflict))
+        {
+            SELECTIVE_DIAG[idx].fetch_add(1, Ordering::Relaxed);
+        }
+        if owner_conflict {
+            SELECTIVE_DIAG[10].fetch_add(1, Ordering::Relaxed);
+        }
         let sentinel = seen.own.then(|| SentinelStretch {
             from: seen.from,
             to: seen.to,
@@ -992,7 +1179,7 @@ fn tally(s: &mut State, seen: &Seen, judged: &Judged, how: u8) {
         });
         match s
             .pages
-            .observe_page_with_sentinel(seen.page, seen.id, obs, sentinel)
+            .observe_page_with_sentinel_and_stamp(seen.page, seen.id, obs, sentinel, seen.stamp)
         {
             PageTransition::Promoted => {
                 SELECTIVE_STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -1164,7 +1351,8 @@ pub(crate) fn touched(at: usize, len: usize, store: bool) {
         };
         for page in first..=last {
             if let Some(owner_id) = s.pages.gpu_only_owner(page) {
-                let self_access = !store && (who == MERGE || (who == REFRESH && copy == owner_id));
+                let self_access =
+                    !store && (who == MERGE || ((who == REFRESH || who == UNDER) && copy == owner_id));
                 if !self_access && s.pages.demote_page(page) {
                     demoted_gpu_only.push(page);
                 }
@@ -1437,11 +1625,13 @@ pub(crate) fn line(frames: f64) {
     }
     let seen = &s.seen;
     s.names.retain(|_, key| seen.contains_key(key));
-    for word in &TRACKED {
-        word.store(0, Ordering::Relaxed);
+    let mut rebuilt = vec![0u64; BITS / 64];
+    for page in s.names.keys().copied().chain(s.pages.active_pages()) {
+        let (word, b) = bit(page);
+        rebuilt[word] |= b;
     }
-    for page in s.names.keys().copied().chain(s.pages.gpu_only_pages()) {
-        mark(page);
+    for (dst, val) in TRACKED.iter().zip(rebuilt) {
+        dst.store(val, Ordering::Relaxed);
     }
     s.frames += frames;
     if s.frames < EVERY {
@@ -1466,12 +1656,26 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "selective copy-back (VICTORY_SELECTIVE_BACK, 64 KiB pages): pages gpu_only={gpu_only} observing={observing} always={always}; \
              skipped per frame {pieces:.1} pieces ({mb:.1} MB); totals: promoted={}, \
-             demoted(read={}, write={}, layer={}, overlap={})",
+             demoted(read={}, write={}, layer={}, overlap={}); \
+             obs(clean={}, unv_layer={}, unv_nolook={}); \
+             pinned(written={}, ref_other={}, title_copy={}, store={}, other={}, cpu_read={}, stale_w={}, under_w={}, overlap={})",
             SELECTIVE_STATS[2].load(Ordering::Relaxed),
             SELECTIVE_STATS[3].load(Ordering::Relaxed),
             SELECTIVE_STATS[4].load(Ordering::Relaxed),
             SELECTIVE_STATS[5].load(Ordering::Relaxed),
             SELECTIVE_STATS[6].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[0].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[1].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[2].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[3].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[4].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[5].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[6].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[7].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[8].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[9].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[11].load(Ordering::Relaxed),
+            SELECTIVE_DIAG[10].load(Ordering::Relaxed),
         );
     }
 }
@@ -1571,5 +1775,103 @@ mod tests {
         // Dropping HEAP_ID cleans up all remaining entries owned by it.
         assert_eq!(map.unregister_owner(HEAP_ID), Vec::<usize>::new());
         assert_eq!(map.counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn classify_observation_keeps_zero_change_under_neutral_and_pins_external_touches() {
+        let base_seen = |layer: u8| Seen {
+            id: 7,
+            copy: (0x1000_0000, 16 << 20),
+            page: 42,
+            frame: 9,
+            bytes: 4096,
+            from: 0,
+            to: 4096,
+            shown: vec![42 * PAGE],
+            open: true,
+            own: true,
+            carded: true,
+            trimmed: true,
+            clean: true,
+            stamp: 1,
+            layer,
+        };
+        // Untouched working set -> CleanOwn.
+        let clean = Judged { written: false, looked: Some((0, 1)), busy: false };
+        assert_eq!(classify_observation(&base_seen(0), &clean).0, BackObservation::CleanOwn { frame: 9 });
+
+        // Self-UNDER scan (e.g. merge_under_writes with 0 changed runs) touched working set -> Unverified, NOT pinned.
+        let hit = Judged { written: false, looked: Some((1, 1)), busy: false };
+        assert_eq!(classify_observation(&base_seen(1 << UNDER), &hit).0, BackObservation::Unverified);
+
+        // Untracked working-set hit (title CPU read) -> ExternalTouch.
+        assert_eq!(classify_observation(&base_seen(0), &hit).0, BackObservation::ExternalTouch);
+
+        // External readers (`REFRESH_OTHER`, `TITLE_COPY`, `STORE`) and CPU writes -> ExternalTouch.
+        assert_eq!(classify_observation(&base_seen(1 << REFRESH_OTHER), &clean).0, BackObservation::ExternalTouch);
+        assert_eq!(classify_observation(&base_seen(1 << TITLE_COPY), &clean).0, BackObservation::ExternalTouch);
+        let written = Judged { written: true, looked: Some((0, 1)), busy: false };
+        assert_eq!(classify_observation(&base_seen(0), &written).0, BackObservation::ExternalTouch);
+    }
+
+    #[test]
+    fn on_copy_stale_ignores_pre_observing_writes_and_demotes_post_writes() {
+        let mut map = SelectivePageMap::new(2, 2);
+        const OWNER: u64 = 10;
+        const OTHER_COPY: u64 = 20;
+
+        // Page 50 enters Observing at stamp 100.
+        assert_eq!(
+            map.observe_page_with_sentinel_and_stamp(
+                50,
+                OWNER,
+                BackObservation::CleanOwn { frame: 1 },
+                None,
+                100,
+            ),
+            PageTransition::None
+        );
+        // Stale pre-observing real write (stamp 50 <= 100) from a partial refresh must NOT pin.
+        let (was_gpu, pinned, reason) = map.on_copy_stale_status(50, OWNER, 10, 100, 50);
+        assert!(!was_gpu && !pinned && reason.is_none());
+        assert_eq!(map.page_state(50), Some((OWNER, BackPolicy::Observing)));
+
+        // Another shadow checking stale write must NOT pin as stale_w (deferred to REFRESH_OTHER).
+        let (was_gpu, pinned, reason) = map.on_copy_stale_status(50, OTHER_COPY, 10, 120, 120);
+        assert!(!was_gpu && !pinned && reason.is_none());
+        assert_eq!(map.page_state(50), Some((OWNER, BackPolicy::Observing)));
+
+        // Page 50 promotes at stamp 200.
+        assert_eq!(
+            map.observe_page_with_sentinel_and_stamp(
+                50,
+                OWNER,
+                BackObservation::CleanOwn { frame: 2 },
+                None,
+                200,
+            ),
+            PageTransition::Promoted
+        );
+        // Pre-promotion lag on owner does not demote GpuOnly.
+        let (was_gpu, pinned, reason) = map.on_copy_stale_status(50, OWNER, 100, 200, 50);
+        assert!(!was_gpu && !pinned && reason.is_none());
+        assert_eq!(map.page_state(50), Some((OWNER, BackPolicy::GpuOnly)));
+
+        // Post-promotion real write demotes GpuOnly and requests force_full.
+        let (was_gpu, pinned, reason) = map.on_copy_stale_status(50, OWNER, 200, 250, 250);
+        assert!(was_gpu && !pinned && matches!(reason, Some(DemoteReason::CpuWrite)));
+        assert_eq!(map.page_state(50), Some((OWNER, BackPolicy::AlwaysCopyBack)));
+
+        // Page 51 observing at stamp 100 IS pinned when owner sees real write > 100.
+        map.observe_page_with_sentinel_and_stamp(
+            51,
+            OWNER,
+            BackObservation::CleanOwn { frame: 1 },
+            None,
+            100,
+        );
+        let (was_gpu, pinned, reason) = map.on_copy_stale_status(51, OWNER, 100, 150, 150);
+        assert!(!was_gpu && pinned && matches!(reason, Some(DemoteReason::CpuWrite)));
+        assert_eq!(map.page_state(51), Some((OWNER, BackPolicy::AlwaysCopyBack)));
     }
 }

@@ -118,21 +118,20 @@ flowchart TD
 
 ---
 
-### FASE 2: Otimização da Thread de Submissão e Redução do Tráfego CPU↔GPU — [CONCLUÍDA EM CÓDIGO E TESTES]
-**Objetivo:** Reduzir o tempo da thread de submissão (atualmente o principal limitador de frame em ~78–83 ms/frame nas primeiras salas, deixando a RTX 4070 ociosa de 12 a 40 ms por frame).
+### FASE 2: Otimização da Thread de Submissão e Redução do Tráfego CPU↔GPU — [CONCLUÍDA E VERIFICADA AO VIVO]
+**Objetivo:** Reduzir o tempo da thread de submissão (atualmente o principal limitador de frame em ~78–101 ms/frame, deixando a RTX 4070 ociosa de 31 a 41 ms por frame).
 
-1. **Eliminação do Copy-Back Desnecessário por Página de 64 KiB (`crates/victory-gpu/src/{shadow.rs, host.rs, backreads.rs, inplace.rs}`) — [CONCLUÍDO EM CÓDIGO/TESTES; A/B AO VIVO PENDENTE]:**
-   - `backreads.rs` habilitado em todos os builds Windows com `SelectivePageMap` (`VICTORY_SELECTIVE_BACK=1|alt`), operando por página de 64 KiB (evoluído após o teste real de 18,4 min provar que 60,3 MB/frame e 45,4 ms/frame residem em heaps compartilhados de 24–174 MiB).
-   - Páginas de 64 KiB em buffers card-resident (`>= 64 KiB`) que completam 32 observações limpas (`own == true`, 0 páginas de 4 KiB tocadas) em 16 frames distintos promovem a `GpuOnly` e pulam o DMA PCIe + merge CPU em `relay_card_back` / `relay_card_inflight`, com rebaixamento imediato por página em `CpuWrite`, `LayerRead`, `Overlap` ou sentinela de working-set.
+1. **Copy-Back Seletivo por Página de 64 KiB (`crates/victory-gpu/src/{shadow.rs, host.rs, backreads.rs, watch.rs, inplace.rs}`) — [CONCLUÍDO; MANTIDO OPT-IN / EXPERIMENTAL]:**
+   - `backreads.rs` habilitado em todos os builds Windows com `SelectivePageMap` (`VICTORY_SELECTIVE_BACK=1|alt`) por página de 64 KiB, rastreamento de escritas reais (`real_written`, `g.opened`, `writing_own_fallback`, `on_copy_stale`) e rebuild atômico do bitmap `TRACKED`.
+   - Testado em 5 sessões reais (~35+ min): atingiu 420 promoções (`stale_w` 2.317 → 29), mas 411/420 foram rebaixadas por views dinâmicas sobrepostas em transição de cena (com leve artefato transitório sem flush síncrono VRAM→RAM), e `VICTORY_BACK_READS=1` revelou que ~49% (~24,5 MB/frame) do copy-back vive em heaps privados `MEM_WRITE_WATCH` (oportunidade futura sem risco especulativo). Mantido **desligado por padrão (opt-in)**.
 2. **Cache de Blocos Não Mapeados Baseado em Eventos (`VICTORY_ABSENT_ONCE` em `crates/victory-gpu/src/watch.rs` e `xmem.rs`) — [CONCLUÍDO E VERIFICADO AO VIVO]:**
-   - Validado em 18,4 min reais no PC alvo: **0** perguntas redundantes ao Windows vs **42.487.285** blocos respondidos do cache (**100,00% de hit rate**).
+   - Validado em 5 sessões reais no PC alvo: **0** perguntas redundantes ao Windows vs **98,6M+** blocos respondidos do cache (**100,00% de hit rate**, 0 artefatos).
 3. **Ajuste Fino de Threads para o Intel i7-12700KF (`crates/victory-gpu/src/{framelog.rs, spread.rs}` e `crates/victory-hle/src/modules/dstorage.rs`) — [CONCLUÍDO E VERIFICADO AO VIVO]:**
-   - Validado em 18,4 min reais no PC alvo: `workers=4 total_logical=20 slow_cores=4 ok=true`; vazamento para E-cores: render **0/925**, submit **0/10.051**, recording **0/98.383** (**0,00%**).
+   - Validado em 5 sessões reais no PC alvo: `workers=4 total_logical=20 slow_cores=4 ok=true`; vazamento para E-cores: **0,00%** em todas as amostras.
 4. **Entregáveis da Fase 2 — [CONCLUÍDOS]:**
    - Código em `crates/victory-gpu/src/{watch.rs, backreads.rs, shadow.rs, host.rs, inplace.rs, framelog.rs, spread.rs, lib.rs}` e `crates/victory-hle/src/modules/{dstorage.rs, xmem.rs}`.
-   - 8 testes unitários nos crates + 4 testes de integração em `tests/phase2_submit_and_threads.rs` (`614 passed, 0 failed, 12 ignored`).
-   - Documentação em `plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
-   - `[INCERTEZA]` Medição empírica A/B da versão v2 (64 KiB por página) de `VICTORY_SELECTIVE_BACK=alt` em gameplay ao vivo pendente do teste de confirmação.
+   - 12 testes unitários nos crates + 4 testes de integração em `tests/phase2_submit_and_threads.rs` (**618 passed, 0 failed, 12 ignored**).
+   - Documentação completa com métricas reais das 5 sessões em `plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
 
 ---
 
