@@ -158,6 +158,7 @@ pub extern "system" fn XMemVirtualAlloc(
         // Invalidate any cached absent-block notes covering newly committed
         // title memory without marking private memory as a section view.
         victory_gpu::title_memory_committed(at as usize, size);
+        victory_gpu::title_memory_alloc(at as u64, size as u64);
     }
     if base.is_null() {
         tracing::debug!(
@@ -1424,6 +1425,7 @@ fn map_inner(
     // and right BEFORE `title_memory_view` so event-only `GUARDS.absent` and
     // `descriptor::host::REMAPPED` never observe an unmapped placeholder.
     victory_gpu::title_memory_remapped(base, len);
+    victory_gpu::title_memory_alloc(base as u64, len as u64);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(
         base,
@@ -1537,6 +1539,7 @@ fn unmap_span(
         // before unmapping it, and notify kept prefix/suffix views AFTER their
         // `MapViewOfFile3` completes so event-only `GUARDS.absent` never gets stuck.
         victory_gpu::title_memory_remapped(at, size);
+        victory_gpu::title_memory_free(at as u64, size as u64);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         unsafe {
             UnmapViewOfFile2(

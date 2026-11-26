@@ -170,23 +170,24 @@ flowchart TD
 
 ---
 
-### FASE 5: Iluminação Completa em Áreas Sombreadas (Ray Tracing End-to-End)
+### FASE 5: Iluminação Completa em Áreas Sombreadas (Ray Tracing End-to-End) — ✅ IMPLEMENTADA E VALIDADA OFFLINE NA RTX 4070 (2026-11-26; `[INCERTEZA]` validação ao vivo pendente)
 **Objetivo:** Ativar a iluminação indireta (bounce light, probes) e sombras ray-traced de lâmpadas e sol para eliminar as áreas pretas nas sombras (`docs/fork-ray-tracing.md`).
 
-1. **Tradução e Criação de Todos os 52 Pipelines do `XboxBvhBuilder.dll` (`crates/victory-shader` e `crates/victory-gpu/src/pipeline.rs`):**
-   - Identificar os 3 programas restantes do builder (49 de 52 traduzem hoje) e os pipelines do builder que a RTX 4070 (32-lane waves) recusa.
-   - Garantir que todos os 52 programas do builder criem seus host pipelines com sucesso para satisfazer a trava de segurança *all-or-none* (`VICTORY_BVH_BUILDER=1`).
-2. **Tradução dos 5 Programas Restantes de Shadow-Mask Trace (`crates/victory-shader`):**
-   - Hoje 59 dos 64 programas de ray traversal traduzem. Diagnosticar com `victory translate` os 5 programas de shadow-mask restantes e implementar as instruções/formas de controle de fluxo faltantes.
-3. **Mapeamento Completo de Alocações no Diretório de Memória por Endereço Raw (`crates/victory-gpu/src/memory.rs`):**
-   - Atualmente, quando um shader de BVH lê um endereço raw de 40 bits cuja página de 64 KiB não está no diretório (`memory.rs`), a leitura retorna `0` e a escrita é perdida (registrando um fault apenas para o frame seguinte), o que corrompe estruturas que o `InitHeaders` / `LoadInstances` acessam indiretamente via ponteiros na memória.
-   - Conectar `memory.rs` ao registro de alocações de `xmem.rs` / `shadow.rs` para mapear proativamente toda a extensão da alocação do título antes do dispatch do builder/trace.
-4. **Validação com `VICTORY_BVH_QUARANTINE=1` e depois `VICTORY_BVH_BUILDER=1`:**
-   - Testar primeiro em modo quarentena (sem escrever de volta na memória da CPU do título) para confirmar ausência de crashes, e em seguida habilitar o ciclo completo de iluminação.
-5. **Entregáveis da Fase 5:**
-   - Código em `crates/victory-shader/src/...` e `crates/victory-gpu/src/{memory.rs, pipeline.rs, draw.rs}`.
-   - Testes de tradução e execução de shaders BVH em `/tests/`.
-   - Documentação em `/plans/documentacao/ray-tracing-e-iluminacao.md`.
+1. **Tradução e Criação de Todos os 52 Pipelines do `XboxBvhBuilder.dll` (`crates/victory-shader/src/emit/uniform.rs`):** ✅
+   - Implementada análise de uniformidade por console-wave em ponto fixo decrescente (`lane_uniform` + `branch_regions`), reconhecendo `ThreadIdInGroup(0) >> log2(wave)`, `ds_read*` em endereço uniforme, predicados `v_cmp*`/`v_cmpx*` e loops wave-uniformes sem barreiras de grupo (com `suspect_s` evitando auto-provas circulares).
+   - Validado offline com `victory translate --validate --pipelines` (`VICTORY_HOST_MAX_WAVE=32`): **52 de 52** programas compute emitidos, **52 validados** no `dxil.dll` e **52 pipelines D3D12 criados** na RTX 4070, satisfazendo a trava *all-or-none* de `VICTORY_BVH_BUILDER=1`.
+2. **Tradução dos 5 Programas Restantes de Shadow-Mask Trace (`crates/victory-shader/src/emit/{shader.rs, mod.rs, lower.rs}`, `crates/victory-gpu/src/{descriptor/host.rs, pipeline/host.rs, draw.rs}`):** ✅
+   - Adicionado o root SRV `SLOT_VIEW_ADDRESSES = 252` (`HostHeap::view_addresses` + `view_title_address` cobrindo buffers e `RAYTRACING_ACCELERATION_STRUCTURE`) para descritores dinâmicos de `RootType::ResourceHeap` lidos pelo endereço raw de 40 bits.
+   - Estendido `mask_dword()` e `widen()` para suportar `MASK_ELSEWHERE` em compute nativo `wave32` com zero barreiras.
+   - Validado offline com `victory translate --validate --pipelines` (`VICTORY_HOST_MAX_WAVE=32`): **5 de 5** programas de shadow-mask emitidos, **5 validados** no `dxil.dll` e **5 pipelines D3D12 criados** na RTX 4070 (**64/64** `image_bvh*` = 100%).
+3. **Mapeamento Completo Limitado de Alocações no Diretório de Memória por Endereço Raw (`crates/victory-gpu/src/{memory.rs, shadow.rs, draw.rs, lib.rs}`, `crates/victory-hle/src/modules/xmem.rs`):** ✅
+   - Conectado `memory.rs` a `shadow::extent` e ao registro mesclado `ALLOCATIONS` (`title_memory_alloc` / `title_memory_free` alimentado por `XMemVirtualAlloc` e map/unmap físico, sem `VirtualQuery`), com `plan_premap_cells()` limitado por `VICTORY_MEMORY_PREMAP_MB` (padrão `16` MiB), expansão em `take_faults()` e inclusão de `USER_VIEW_ADDRESS` em `draw.rs::memory_ready()`.
+4. **Validação ao Vivo com `VICTORY_BVH_QUARANTINE=1` e depois `VICTORY_BVH_BUILDER=1` (`[INCERTEZA]`):** ⏳
+   - Scripts locais gerados fora do repositório (`run-phase5-quarantine.ps1` e `run-phase5-full.ps1`) para o usuário validar primeiro em quarentena (0 crashes / contagem de faults) e em seguida habilitar o ciclo completo de iluminação indireta e sombras.
+5. **Entregáveis da Fase 5:** ✅
+   - Código em `crates/victory-shader/src/emit/{uniform.rs, shader.rs, mod.rs, lower.rs, wave64_tests.rs}`, `crates/victory-gpu/src/{memory.rs, shadow.rs, descriptor/host.rs, pipeline/host.rs, draw.rs, lib.rs}` e `crates/victory-hle/src/modules/xmem.rs`.
+   - 11 novos testes (4 GPU/DXIL em `victory-shader`, 4 em `victory-gpu::memory` + 3 de integração em `tests/phase5_ray_tracing.rs`).
+   - Documentação completa em `plans/documentacao/ray-tracing-e-iluminacao.md`.
 
 ---
 

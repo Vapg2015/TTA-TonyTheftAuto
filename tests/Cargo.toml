@@ -29,6 +29,10 @@ path = "phase3_streaming_and_xmem.rs"
 name = "phase4_gpu_opt"
 path = "phase4_gpu_opt.rs"
 
+[[test]]
+name = "phase5_ray_tracing"
+path = "phase5_ray_tracing.rs"
+
 [dependencies]
 victory-core.workspace = true
 victory-gpu.workspace = true

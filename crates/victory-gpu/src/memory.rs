@@ -44,7 +44,7 @@
 //! compared on the CPU afterwards, as for any unordered access view): a
 //! dirty-page mask written by the shader would bound both.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -61,6 +61,151 @@ const COPIES: u32 = 1023;
 const CELL: u64 = 4 << 20;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
+/// Default maximum bytes pre-mapped around a single named 40-bit title
+/// address (`VICTORY_MEMORY_PREMAP_MB`, in MiB; `0` reverts to the legacy
+/// 2-cell `[cell, cell + 4 MiB]` window).
+pub const DEFAULT_PREMAP_MIB: u64 = 16;
+
+/// Committed title memory allocations reported by the memory module
+/// (`XMemVirtualAlloc` / physical-page views), stored as merged
+/// non-overlapping `[start, end)` intervals so raw 40-bit pre-mapping never
+/// calls kernel `VirtualQuery` on hot paths.
+static ALLOCATIONS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// Records committed title memory `[start, start + len)` for raw-address
+/// extent pre-mapping (merging adjacent or overlapping intervals).
+pub fn title_memory_alloc(start: u64, len: u64) {
+    if start == 0 || len == 0 {
+        return;
+    }
+    let mut new_start = start;
+    let mut new_end = start.saturating_add(len);
+    let mut map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((&k, &v)) = map.range(..=start).next_back()
+        && v >= start
+    {
+        new_start = k;
+        new_end = new_end.max(v);
+        map.remove(&k);
+    }
+    let absorbed: Vec<(u64, u64)> = map
+        .range(new_start..=new_end)
+        .map(|(&k, &v)| (k, v))
+        .collect();
+    for (k, v) in absorbed {
+        new_end = new_end.max(v);
+        map.remove(&k);
+    }
+    map.insert(new_start, new_end);
+}
+
+/// Removes unmapped or freed title memory `[start, start + len)` from the
+/// raw-address allocation table, splitting any containing interval cleanly.
+pub fn title_memory_free(start: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let mut map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut hit: Vec<(u64, u64)> = Vec::new();
+    if let Some((&k, &v)) = map.range(..start).next_back()
+        && v > start
+    {
+        hit.push((k, v));
+    }
+    hit.extend(map.range(start..end).map(|(&k, &v)| (k, v)));
+    for (k, v) in hit {
+        map.remove(&k);
+        if k < start {
+            map.insert(k, start);
+        }
+        if v > end {
+            map.insert(end, v);
+        }
+    }
+}
+
+/// Returns the containing `(start, len)` span for `address` from either
+/// registered D3D12 title buffers or committed title memory allocations.
+pub fn allocation_extent(address: u64) -> Option<(u64, u64)> {
+    if let Some(span) = crate::shadow::extent(address) {
+        return Some(span);
+    }
+    let map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    map.range(..=address)
+        .next_back()
+        .filter(|&(_, &end)| end > address)
+        .map(|(&start, &end)| (start, end - start))
+}
+
+fn premap_max_bytes() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let mib = std::env::var("VICTORY_MEMORY_PREMAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_PREMAP_MIB);
+        mib.saturating_mul(1 << 20)
+    })
+}
+
+/// Plans the 4 MiB cell base addresses to pre-map around `address` given an
+/// optional containing allocation `(start, len)` and a per-address byte cap
+/// `max_bytes` (`0` = legacy `[cell, cell + 4 MiB]` fallback).
+///
+/// When the containing allocation fits within `max_bytes`, every 4 MiB cell of
+/// the allocation is pre-mapped (covering both backward header/table offsets
+/// and forward node arrays in one shot). When the allocation is a larger pool
+/// (for example a 1 GiB sub-allocated heap), a bounded `max_bytes` window
+/// centered around `address` (1 cell behind + forward cells) is returned so
+/// large pools never exhaust the [`COPIES`] directory limit.
+pub fn plan_premap_cells(address: u64, alloc_span: Option<(u64, u64)>, max_bytes: u64) -> Vec<u64> {
+    let max_addr = u64::from(MEMORY_PAGES - 1) * PAGE;
+    if address >= max_addr {
+        return Vec::new();
+    }
+    let addr_cell = address & !(CELL - 1);
+    let legacy = || {
+        let mut out = vec![addr_cell];
+        let next = addr_cell.saturating_add(CELL);
+        if next < max_addr {
+            out.push(next);
+        }
+        out
+    };
+    if max_bytes == 0 {
+        return legacy();
+    }
+    let Some((start, len)) = alloc_span else {
+        return legacy();
+    };
+    if len == 0 {
+        return legacy();
+    }
+    let end = start.saturating_add(len);
+    if address < start || address >= end {
+        return legacy();
+    }
+    let first_cell = start & !(CELL - 1);
+    let last_cell = (end - 1) & !(CELL - 1);
+    let max_cells = (max_bytes / CELL).max(2);
+    let total_cells = ((last_cell - first_cell) / CELL) + 1;
+    let (win_start, count) = if total_cells <= max_cells {
+        (first_cell, total_cells)
+    } else {
+        let mut ws = addr_cell.saturating_sub(CELL).max(first_cell);
+        let span = (max_cells - 1) * CELL;
+        if ws.saturating_add(span) > last_cell {
+            ws = last_cell.saturating_sub(span).max(first_cell);
+        }
+        let n = (((last_cell - ws) / CELL) + 1).min(max_cells);
+        (ws, n)
+    };
+    (0..count)
+        .map(|i| win_start + i * CELL)
+        .filter(|&c| c < max_addr)
+        .collect()
+}
 
 struct Memory {
     /// Buffer, its mapping, its GPU address.
@@ -215,21 +360,35 @@ impl Memory {
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
                 tracing::warn!(
                     pages = pages.len(),
+                    copies = self.copies.len(),
                     first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
                     "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
                 );
             }
         }
         for page in pages {
-            self.map(u64::from(page) * PAGE);
+            self.name(u64::from(page) * PAGE);
         }
     }
 
-    /// What a dispatch names: the copy around `address` and the 4 MiB
-    /// after it.
+    /// What a dispatch names: pre-maps the bounded title allocation extent
+    /// around `address` (`plan_premap_cells`), falling back to the cell of
+    /// `address` and the 4 MiB cell after it when no allocation span is known.
     fn name(&mut self, address: u64) {
+        if self.copies.len() >= COPIES as usize {
+            return;
+        }
+        let addr_cell = address & !(CELL - 1);
+        let cells = plan_premap_cells(address, allocation_extent(address), premap_max_bytes());
         self.map(address);
-        self.map((address & !(CELL - 1)) + CELL);
+        for cell in cells {
+            if self.copies.len() >= COPIES as usize {
+                break;
+            }
+            if cell != addr_cell {
+                self.map(cell);
+            }
+        }
     }
 }
 
@@ -316,4 +475,86 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn plan_premap_maps_full_allocation_when_within_cap() {
+        let start = 0x10_0000_0000u64;
+        let len = 12 * MIB;
+        let cells = plan_premap_cells(start + 9 * MIB + 0x1234, Some((start, len)), 16 * MIB);
+        assert_eq!(cells, vec![start, start + 4 * MIB, start + 8 * MIB]);
+    }
+
+    #[test]
+    fn plan_premap_centers_window_inside_large_pool() {
+        let start = 0x18_0000_0000u64;
+        let len = 1024 * MIB;
+        // Pointer 32 MiB inside a 1 GiB pool: 1 cell behind + cell + 2 cells forward = 16 MiB.
+        let cells = plan_premap_cells(start + 32 * MIB + 0x80, Some((start, len)), 16 * MIB);
+        assert_eq!(
+            cells,
+            vec![
+                start + 28 * MIB,
+                start + 32 * MIB,
+                start + 36 * MIB,
+                start + 40 * MIB,
+            ]
+        );
+        // Near pool start: clamped to pool start.
+        let at_start = plan_premap_cells(start + 0x40, Some((start, len)), 16 * MIB);
+        assert_eq!(
+            at_start,
+            vec![start, start + 4 * MIB, start + 8 * MIB, start + 12 * MIB]
+        );
+        // Near pool end: clamped to pool tail.
+        let at_end = plan_premap_cells(start + len - 0x40, Some((start, len)), 16 * MIB);
+        assert_eq!(
+            at_end,
+            vec![
+                start + 1008 * MIB,
+                start + 1012 * MIB,
+                start + 1016 * MIB,
+                start + 1020 * MIB,
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_premap_falls_back_to_legacy_two_cells_when_unknown_or_disabled() {
+        let addr = 0x1_0040_1234u64;
+        assert_eq!(
+            plan_premap_cells(addr, None, 16 * MIB),
+            vec![0x1_0040_0000, 0x1_0080_0000]
+        );
+        assert_eq!(
+            plan_premap_cells(addr, Some((0x1_0000_0000, 32 * MIB)), 0),
+            vec![0x1_0040_0000, 0x1_0080_0000]
+        );
+    }
+
+    #[test]
+    fn allocation_table_merges_adjacent_and_splits_freed_ranges() {
+        // High synthetic test range that never collides with real process allocations.
+        let base = 0x7e_0000_0000u64;
+        title_memory_free(base, 32 * MIB);
+        title_memory_alloc(base, 4 * MIB);
+        title_memory_alloc(base + 4 * MIB, 8 * MIB);
+        assert_eq!(allocation_extent(base + 6 * MIB), Some((base, 12 * MIB)));
+        // Free the middle 4 MiB chunk: splits into [0..4M) and [8M..12M).
+        title_memory_free(base + 4 * MIB, 4 * MIB);
+        assert_eq!(allocation_extent(base + MIB), Some((base, 4 * MIB)));
+        assert_eq!(allocation_extent(base + 5 * MIB), None);
+        assert_eq!(
+            allocation_extent(base + 9 * MIB),
+            Some((base + 8 * MIB, 4 * MIB))
+        );
+        title_memory_free(base, 12 * MIB);
+        assert_eq!(allocation_extent(base), None);
+    }
 }

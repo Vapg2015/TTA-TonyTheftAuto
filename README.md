@@ -234,6 +234,44 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   architecture, live RTX 4070 benchmarks, and switches in
   `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`.
 
+### Phase 5 — End-to-End Ray Tracing on Wave32: 52/52 BVH Builder, 64/64 Ray Traversal & Bounded Raw-Memory Extent Pre-Mapping (2026-11-26)
+
+- **Wave-uniform greatest-fixed-point analysis (`victory-shader/src/emit/uniform.rs`) — 52/52 BVH
+  builder compute pipelines on RTX 4070 (`wave32`):**
+  Factored `branch_regions()` and upgraded `lane_uniform()` to a sound greatest-fixed-point
+  console-wave uniformity analysis seeding `ThreadIdInGroup(0) >> log2(wave)` (when
+  `threads[0] % wave == 0`), `ThreadIdInGroup(1|2)`, uniform `ds_read*` loads, uniform
+  `v_cmp*`/`v_cmpx*` predicates, wave-uniform `Atom::Phi` masks, and loop-carried VGPR phis,
+  while tracking `v_readfirstlane`/`v_readlane` scalars in `!all[b]` blocks to prevent circular
+  self-proofs. All **52 of 52** `XboxBvhBuilder.dll` compute shaders now translate on `wave32`,
+  validate with Windows SDK `dxil.dll`, and create real RTX 4070 `ID3D12PipelineState`s with zero
+  group barriers inside per-wave scan loops and zero unsafe shortcuts.
+- **Dynamic `ResourceHeap` view-address table (`SLOT_VIEW_ADDRESSES = 252`) & native `wave32`
+  `MASK_ELSEWHERE` widening (`victory-shader/src/emit/{shader.rs, mod.rs, lower.rs}`,
+  `victory-gpu/src/{descriptor/host.rs, pipeline/host.rs, draw.rs}`) — 64/64 ray traversal
+  pipelines on RTX 4070 (`wave32`):**
+  Added the per-slot `(low, high)` 64-bit title virtual address table (`HostHeap::view_addresses`,
+  populated on every descriptor write via `view_title_address` covering buffer views and
+  `RAYTRACING_ACCELERATION_STRUCTURE` SRVs) for dynamically indexed `RootType::ResourceHeap`
+  descriptors read solely for their raw 40-bit address, and extended native `wave32` compute
+  `mask_dword()` + `widen()` to handle `MASK_ELSEWHERE` with zero barriers. All **5 remaining**
+  shadow-mask ray traversal shaders now translate, validate with `dxil.dll`, and create real
+  RTX 4070 pipelines (**64/64** `image_bvh*` shaders = 100%).
+- **Bounded raw 40-bit allocation extent pre-mapping (`victory-gpu/src/{memory.rs, shadow.rs,
+  draw.rs, lib.rs}`, `victory-hle/src/modules/xmem.rs`):**
+  Connected `memory.rs` to registered D3D12 buffer extents (`shadow::extent`) and an O(log N)
+  merged interval table (`title_memory_alloc` / `title_memory_free` fed from `XMemVirtualAlloc` and
+  physical-page map/unmap, avoiding kernel `VirtualQuery` stalls). Added `plan_premap_cells()`
+  capped by `VICTORY_MEMORY_PREMAP_MB` (default `16` MiB; `0` legacy 2-cell mode) to pre-map full
+  BVH allocations (or centered windows inside large pools without exhausting `COPIES = 1023`),
+  expanded `take_faults()` to pre-map around faulted pages, and fed `USER_VIEW_ADDRESS` table
+  addresses into `draw.rs::memory_ready()`.
+- **Added 11 Phase 5 tests (4 GPU/DXIL unit tests in `victory-shader`, 4 unit tests in
+  `victory-gpu::memory` + 3 integration tests in `tests/phase5_ray_tracing.rs`)** and documented
+  architecture and switches in `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: live
+  RTX 4070 quarantine (`VICTORY_BVH_BUILDER=1` + `VICTORY_BVH_QUARANTINE=1`) and full ray-traced
+  lighting verification remain pending user execution.]`
+
 ### Newest (2026-11-25, night UTC)
 
 **Small buffers into the card's memory: about 18 ms of card time a frame gone, 5 ms of frame so far.**

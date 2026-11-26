@@ -96,6 +96,11 @@ pub use indirect::compute_dispatch_x_chunks;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
+pub use memory::{
+    DEFAULT_PREMAP_MIB, allocation_extent, plan_premap_cells, title_memory_alloc,
+    title_memory_free,
+};
+#[cfg(windows)]
 pub use watch::{
     ABSENT_EVENT_ONLY, absent_note_valid, parse_absent_ms, title_memory_committed,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,

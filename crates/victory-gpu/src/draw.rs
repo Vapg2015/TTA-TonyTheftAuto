@@ -1048,8 +1048,8 @@ impl State {
         // The title address of the buffer view at that dword of the table.
         let address = match self.roots_ref(compute).get(usize::from(slot)) {
             Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
-                .and_then(|view| crate::descriptor::host::buffer_range(&view))
-                .map_or(0, |range| range.0),
+                .and_then(|view| crate::descriptor::host::view_title_address(&view))
+                .unwrap_or(0),
             _ => 0,
         };
         if address == 0 {
@@ -1064,18 +1064,35 @@ impl State {
 
     /// For a shader that reads title memory by address
     /// ([`crate::memory`]): its directory, fault notes and view slots,
-    /// with the pages of the root views the list has set made ready.
-    fn memory_ready(&self, list: &HostList, compute: bool, writes: bool) -> Option<crate::memory::Ready> {
+    /// with the pages of the root views, root constants, and table-bound
+    /// `USER_VIEW_ADDRESS` descriptors the list has set made ready.
+    fn memory_ready(
+        &self,
+        list: &HostList,
+        compute: bool,
+        user_data: &[victory_shader::emit::UserData],
+        writes: bool,
+    ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
-        for root in self.roots_ref(compute) {
+        let roots = self.roots_ref(compute);
+        for root in roots {
             match root {
                 Root::View(address) => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
+            }
+        }
+        for u in user_data {
+            if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS)
+                && let Some(&Root::Table(table)) = roots.get(usize::from(u.slot))
+                && let Some(view) = crate::descriptor::view(table + u64::from(u.dword) * 4)
+                && let Some(address) = crate::descriptor::host::view_title_address(&view)
+            {
+                addresses.push(address);
             }
         }
         crate::memory::ready(list, heap, &addresses, &constants, writes)
@@ -1261,7 +1278,7 @@ impl State {
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, compute, &t.host.user_data, writes) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1325,6 +1342,24 @@ impl State {
                                 }
                             },
                             None => once!("a shader picks buffers from a view heap that is not set"),
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
+                        // Ours, not the title's: the shader reads the 40-bit
+                        // title address out of a buffer / BVH descriptor it
+                        // picked dynamically from the view heap.
+                        match self.heap_view_addresses(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads view addresses from a view heap that is not set"),
                         }
                         continue;
                     }
@@ -1604,6 +1639,29 @@ impl State {
             }
         }
         true
+    }
+
+    /// For a shader that dynamically loads a buffer or ray-tracing
+    /// acceleration-structure descriptor from the view heap solely to take
+    /// its 40-bit title address (`SLOT_VIEW_ADDRESSES`): returns the GPU
+    /// address of the bound view heap's `(low, high)` address table and keeps
+    /// its backing buffer alive for the list.
+    fn heap_view_addresses(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.view_addresses_gpu()?;
+        const ONCE: usize = usize::MAX - 0x5f;
+        if list.first_use(ONCE)
+            && let Some(buffer) = host.view_addresses_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
     }
 
     /// For a shader that picks buffers from the view heap by an index it

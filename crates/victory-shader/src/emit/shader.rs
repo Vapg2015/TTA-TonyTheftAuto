@@ -47,6 +47,16 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// The root SRV `t<SLOT_VIEW_ADDRESSES>` in [`ROOT_CBV_SPACE`] of a shader
+/// that reads a buffer or acceleration-structure descriptor dynamically from
+/// the view heap (`RootType::ResourceHeap`) solely for its 40-bit title
+/// address (for instance, shadow-mask ray traversal walking a BVH whose
+/// descriptor index is computed per wave): a raw buffer of
+/// [`SLOT_STRIDES_COUNT`] pairs of dwords `(low, high)` maintained by the
+/// host (`HostHeap`), entry `i` holding the 64-bit title virtual address of
+/// the view at heap slot `i` (`0` if none or not a buffer/acceleration
+/// structure).
+pub const SLOT_VIEW_ADDRESSES: u8 = 252;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// Dwords of the [`SLOT_FAULTS`] buffer.

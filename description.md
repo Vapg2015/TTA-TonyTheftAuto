@@ -1,7 +1,7 @@
 # Descrição Técnica e Estado Atual do Projeto (`TTA-TonyTheftAuto` / `VIctory Fork`)
 
 > **Última atualização:** 2026-11-26  
-> **Base de código analisada:** Commit `5abfdaf` + Fase 4 (Otimização de GPU: `WIDE`, `CARD_COMPARE_WIDE`, `VICTORY_INDIRECT_GATHER` Multi-Segmento e Slots `0x1c8`/`0x218`)  
+> **Base de código analisada:** Commit `740e911` + Fase 5 (Ray Tracing End-to-End em `wave32`: 52/52 BVH Builder, 64/64 Traversal e Pré-Mapeamento Limitado em `memory.rs`)  
 > **Propósito deste documento:** Servir como base de conhecimento técnico permanente para todas as sessões futuras de engenharia de porting, otimização e correção de bugs.
 
 ---
@@ -134,12 +134,12 @@ Para atingir o objetivo final do projeto (**mundo renderizado corretamente, com 
 
 ### 6.1. Iluminação Indireta e Sombras (Ray Tracing em `docs/fork-ray-tracing.md`)
 
-- **Sintoma:** Tudo que não recebe luz direta do sol fica completamente preto (interiores sem sol, lado sombreado de rostos, salas iluminadas apenas por lâmpadas).
-- **Causa:** A luz indireta (probes, bounce, reflexos) e as sombras de lâmpadas e do sol são calculadas via Ray Tracing em compute shaders usando `XboxBvhBuilder.dll` (52 programas compute) e 64 programas de traversal que executam as instruções de hardware `image_bvh64_intersect_ray` e `image_bvh_intersect_ray` lendo endereços raw de 40 bits.
-- **O que falta resolver:**
-    1. Dos 52 programas do builder, 49 traduzem, mas com `VICTORY_BVH_BUILDER=1` o builder permanece desligado porque a regra de segurança (`crates/victory-gpu/src/pipeline.rs`) exige que **todos** os pipelines criados pelo builder tenham um host pipeline válido (alguns ainda falham na criação/tradução por requisitos de `wave64` em GPU `wave32`).
-    2. Dos 64 programas de trace, 59 traduzem; **faltam 5 programas de shadow-mask trace**.
-    3. No módulo `crates/victory-gpu/src/memory.rs`, acessos por endereço raw a páginas de memória do título que ainda não possuem cópia registrada no diretório retornam 0 (leituras) ou são descartados (escritas) no frame atual, só criando a cópia para o próximo frame via buffer de `faults`. É necessário pré-mapear toda a extensão da alocação do título em torno dos ponteiros conhecidos.
+- **Sintoma anterior:** Tudo que não recebe luz direta do sol ficava completamente preto (interiores sem sol, lado sombreado de rostos/personagens, salas iluminadas apenas por lâmpadas).
+- **Implementado em código e validado offline na RTX 4070 (`wave32` + `dxil.dll`) na Fase 5 (`plans/documentacao/ray-tracing-e-iluminacao.md`):**
+    1. **52 de 52 programas do `XboxBvhBuilder.dll` traduzidos, validados no `dxil.dll` e com pipelines criados na RTX 4070 (`wave32`):** análise de uniformidade por console-wave em ponto fixo (`lane_uniform` + `branch_regions` em `victory-shader/src/emit/uniform.rs`, reconhecendo `ThreadIdInGroup(0) >> log2(wave)`, `ds_read*` em endereço uniforme, predicados `v_cmp*`/`v_cmpx*` e loops wave-uniformes com proteção contra circularidade), satisfazendo a trava *all-or-none* de `VICTORY_BVH_BUILDER=1` com zero barreiras de grupo dentro dos loops por wave.
+    2. **64 de 64 programas `image_bvh*` (incluindo os 5 de shadow-mask) traduzidos, validados no `dxil.dll` e com pipelines criados na RTX 4070 (`wave32`):** adicionado o root SRV `SLOT_VIEW_ADDRESSES = 252` (`HostHeap::view_addresses` + `view_title_address` suportando buffer views e `RAYTRACING_ACCELERATION_STRUCTURE`) para descritores dinâmicos de `RootType::ResourceHeap` lidos apenas pelo endereço raw de 40 bits, e estendido `mask_dword()` + `widen()` para `MASK_ELSEWHERE` em compute nativo `wave32` (zero barreiras).
+    3. **Pré-mapeamento limitado de extensões raw de 40 bits (`victory-gpu/src/{memory.rs, shadow.rs, draw.rs}`, `victory-hle/src/modules/xmem.rs`):** conectado `memory.rs` a `shadow::extent` e ao registro de intervalos mesclados (`title_memory_alloc` / `title_memory_free` sem `VirtualQuery`), com `plan_premap_cells()` limitado por `VICTORY_MEMORY_PREMAP_MB` (padrão `16` MiB), expansão em `take_faults()` e inclusão de `USER_VIEW_ADDRESS` em `draw.rs::memory_ready()`.
+    4. `[INCERTEZA]` Validação ao vivo em quarentena (`VICTORY_BVH_BUILDER=1` + `VICTORY_BVH_QUARANTINE=1`) e confirmação visual/desempenho do modo completo (`VICTORY_BVH_BUILDER=1`) pendentes de execução pelo usuário.
 
 ### 6.2. Gargalo da Thread de Submissão e Copy-Back Desnecessário (`victory-gpu`)
 
@@ -185,7 +185,7 @@ Durante a inspeção e configuração técnica do ambiente local nesta máquina 
 - **Rust Toolchain (`rustup`):** O toolchain pinado em `rust-toolchain.toml` (`1.98.1-x86_64-pc-windows-msvc` com `rustfmt` e `clippy`) está instalado e ativo (`rustc 1.98.1`, `cargo 1.98.1`).
 - **MSVC & Windows 10/11 SDK (`Visual Studio 2022 BuildTools`):** Instalado em `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` com `Microsoft.VisualStudio.Workload.VCTools` (`link.exe`, bibliotecas de importação do Windows e `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxil.dll`).
 - **Dados do Jogo (`victory.toml`):** Configurado localmente em `victory.toml` (git-ignored, apontando para o dump do título fora do repositório, validado por `victory config` e `cargo xtask policy` conforme Regra #1).
-- **Estrutura da Suíte de Testes Raiz (`/tests`):** Integrada ao workspace Cargo como pacote `victory-tests` (`tests/Cargo.toml`, `tests/suite.rs`, `tests/phase0_baseline.rs`, `tests/phase1_gpu_stability.rs`, `tests/phase2_submit_and_threads.rs`, `tests/phase3_streaming_and_xmem.rs`, `tests/phase4_gpu_opt.rs`), mantendo `tests/fixtures/hle-probe` excluído como fixture standalone. Toda nova funcionalidade deve registrar testes em `/tests` para execução automática via `cargo test --workspace --locked`.
+- **Estrutura da Suíte de Testes Raiz (`/tests`):** Integrada ao workspace Cargo como pacote `victory-tests` (`tests/Cargo.toml`, `tests/suite.rs`, `tests/phase0_baseline.rs`, `tests/phase1_gpu_stability.rs`, `tests/phase2_submit_and_threads.rs`, `tests/phase3_streaming_and_xmem.rs`, `tests/phase4_gpu_opt.rs`, `tests/phase5_ray_tracing.rs`), mantendo `tests/fixtures/hle-probe` excluído como fixture standalone. Toda nova funcionalidade deve registrar testes em `/tests` para execução automática via `cargo test --workspace --locked`.
 - **Estado da Fase 0 (Baseline, Clippy e Política de Assets — Concluída em 2026-11-25):**
     - Corrigida a violação de tamanho em `diagnostics/timing-run-2026-11-25.txt` (recortado para `373.481 bytes`, abaixo do limite de `524.288 bytes` de `xtask/src/policy.rs`, preservando o cabeçalho de inicialização e as últimas 1.200 linhas de métricas de mundo).
     - Corrigida a condição de corrida entre os 2 thread groups de 64 lanes no teste `indirect::tests::warp_budget_saturates_without_wraparound_and_preserves_draw_fields` (`crates/victory-gpu/src/indirect.rs`), aceitando `[1, 2]` (Grupo 0 vencedor) ou `[64, 65]` (Grupo 1 vencedor).
@@ -212,7 +212,12 @@ Durante a inspeção e configuração técnica do ambiente local nesta máquina 
     - Implementado `Module::trim_wide_raw_loads` + `wide_raw_load_trim` (`victory-shader`, ativado via `VICTORY_SHADER_OPT=127` com `opt::WIDE` repassado em `shader.rs`), `CARD_COMPARE_WIDE` 64-threads/bloco + loteamento da `sync list` (`VICTORY_CARD_HASH_WIDE=1` padrão), `VICTORY_INDIRECT_GATHER_SPLIT=1` + correção de falsos `gather_close()` + telemetria GPU-side de dispatches compute `> 65.535` em X (`budget[3..=4]`, `compute_dispatch_x_chunks`), e instrumentação/diagnóstico seguro dos slots `0x1c8`/`0x218` (`root::blob_len_if_root`, `device::unknown_pipeline_calls`).
     - Validado ao vivo na RTX 4070 12 GB (0 erros/panics/device losses): GPU total caiu **-35,5% a -36,4%** (`53,0 -> 34,2 ms` normal; `68,7 -> 43,7 ms` pesado), `send-and-hash` **-74,5%** (`18,82 -> 4,80 ms`), `compare` **-65,5%** (`5,31 -> 1,83 ms`), `Gathered` **+182%** (`504 -> 1.420`/frame, `Stopped` **-73,6%**), frames longos 3D **-21,3%** (`314,0 -> 247,0 ms`) e janelas pós-aquecimento em **74–86 ms (11,6–13,5 FPS)**, com GPU ociosa `51,1–73,2 ms` (teto de FPS agora 100% CPU `submit thread`).
     - Adicionados 11 novos testes (3 em `victory-shader`, 3 em `victory-gpu` e 5 em `tests/phase4_gpu_opt.rs`), elevando a suíte do workspace para **635 passed, 0 failed, 12 ignored**, com `cargo xtask policy` e `cargo clippy` (padrão e `--all-features`) limpos.
-    - Documentação dedicada atualizada em `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`. Próxima etapa: **Fase 5 (Iluminação Completa em Áreas Sombreadas — Ray Tracing End-to-End)**.
+    - Documentação dedicada atualizada em `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`.
+- **Estado da Fase 5 (Iluminação Completa em Áreas Sombreadas — Ray Tracing End-to-End em `wave32` — Implementada e validada offline/testes em 2026-11-26):**
+    - `lane_uniform()` + `branch_regions()` em ponto fixo (`victory-shader/src/emit/uniform.rs`) desbloquearam os 3 scans faltantes: **52/52** shaders do `XboxBvhBuilder.dll` traduzidos, validados no `dxil.dll` e com pipelines criados na RTX 4070 (`wave32`).
+    - `SLOT_VIEW_ADDRESSES = 252` (`HostHeap::view_addresses`, `view_title_address`, `Lower::view_address` para `RootType::ResourceHeap`) + suporte nativo `wave32` a `MASK_ELSEWHERE` com `widen()` desbloquearam todos os **5/5** shaders de shadow-mask ray traversal (**64/64** `image_bvh*` = 100%, validados no `dxil.dll` e com pipelines criados na RTX 4070).
+    - `memory.rs` conectado a `shadow::extent` + registro mesclado `title_memory_alloc`/`title_memory_free` (`xmem.rs`) + `plan_premap_cells()` limitado por `VICTORY_MEMORY_PREMAP_MB` (padrão `16` MiB) + `USER_VIEW_ADDRESS` em `draw.rs::memory_ready()`.
+    - Adicionados 11 novos testes (4 GPU/DXIL em `victory-shader`, 4 em `victory-gpu::memory` e 3 em `tests/phase5_ray_tracing.rs`) e documentação dedicada em `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: validação ao vivo em quarentena e modo completo pendente de execução pelo usuário.]` Próxima etapa: **Fase 6 (Consolidação de Switches Padrão, Limpeza de Código e Fechamento)** após validação ao vivo da Fase 5.
 
 ---
 

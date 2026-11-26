@@ -530,3 +530,206 @@ fn scc_of_a_mask_operation_joined_with_a_scalar_test_needs_the_skip_wave_wide() 
     }
     eprintln!("ran on the hardware device: the inner test's SCC for every lane once some lane is inside");
 }
+
+/// A 256-thread (4 console wave64 waves = 8 host wave32 waves) compute shader matching the
+/// BVH builder's per-wave LDS prefix-scan pattern: each wave writes `11 + wave_idx` to
+/// `LDS[wave_idx * 4]`, then waves `1..3` loop over preceding waves with a wave-uniform
+/// `v_cmpx_ne_u32`/`v_cmpx_eq_u32` exit test (`v7 = v0 >> 6`), `ds_read_b32` at a uniform
+/// address, and `v_readfirstlane_b32 s17, v8`.
+///
+/// Must lower cleanly on wave32 with zero barriers inside the per-wave loop, pass `dxil.dll`
+/// validation, and compute `11 + 12 + 13 = 36` for wave 3 on the GPU.
+#[test]
+fn wave_uniform_prefix_scan_loop_lowers_on_wave32_without_barriers() {
+    let words = [
+        0xD765_0007,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v7, -1, 0
+        0xD766_0009,
+        0x0002_0EC1, // v_mbcnt_hi_u32_b32 v9, -1, v7  (console lane 0..63; forces wave32 exchange)
+        0x2C0E_0086, // v_lshrrev_b32 v7, 6, v0          (wave index 0..3; wave-uniform!)
+        0x4A0C_0E8B, // v_add_nc_u32 v6, 11, v7          (11 + wave_idx)
+        0xBE80_047E, // s_mov_b64 s[0:1], exec
+        0x7DA4_12BF, // v_cmpx_eq_u32 exec, 63, v9       (lane 63 of each wave)
+        0x3410_0E82, // v_lshlrev_b32 v8, 2, v7
+        0xD834_0000,
+        0x0000_0608, // ds_write_b32 v8, v6
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000, // s_barrier
+        0x7E10_0280, // v_mov_b32 v8, 0
+        0xBE80_047E, // s_mov_b64 s[0:1], exec
+        0x7DAA_0E80, // v_cmpx_ne_u32 exec, 0, v7        (waves 1..3 enter loop; wave 0 skips)
+        0xBF88_0012, // s_cbranch_execz +18 -> restore
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0xBE92_0380, // s_mov_b32 s18, 0
+        0xBE91_0380, // s_mov_b32 s17, 0
+        0xBF82_0002, // s_branch +2 -> loop body
+        // loop header (backedge target):
+        0x87FE_0610, // s_and_b64 exec, s[16:17], s[6:7]
+        0x7E22_0508, // v_readfirstlane_b32 s17, v8
+        // loop body:
+        0x8F10_8212, // s_lshl_b32 s16, s18, 2
+        0x8112_8112, // s_add_i32 s18, s18, 1
+        0x7E10_0210, // v_mov_b32 v8, s16
+        0xD8D8_0000,
+        0x0800_0008, // ds_read_b32 v8, v8
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A10_1011, // v_add_nc_u32 v8, s17, v8
+        0xBE90_047E, // s_mov_b64 s[16:17], exec
+        0x7DA4_0E12, // v_cmpx_eq_u32 exec, s18, v7
+        0xBF80_0000, // s_nop 0
+        0x8A86_7E06, // s_andn2_b64 s[6:7], s[6:7], exec
+        0xBF85_FFF2, // s_cbranch_scc1 -14 -> loop header
+        // restore:
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0x7DA4_00FF,
+        0x0000_00FF, // v_cmpx_eq_u32 exec, 255, v0 (last thread in wave 3)
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 8 << 8, // buffer_store_dword v8, off, s[8:11], 0
+    ];
+    let mut native = native_of(&words, true, 256);
+    if let StageIo::Cs(ref mut cs) = native.io {
+        // Reserve 512 bytes (1 block) of LDS in COMPUTE_PGM_RSRC2 bits 15..23.
+        cs.rsrc2 |= 1 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("wave-uniform prefix scan must lower on wave32");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = on_the_card(&shader, [0, 0]) else { return };
+    assert_eq!(got, 11 + 12 + 13, "wave 3 exclusive prefix sum over waves 0..2");
+}
+
+/// Soundness guard: if a loop-carried VGPR passed to `v_readfirstlane_b32` starts from a
+/// non-uniform per-lane input (`v0`), `lane_uniform` must NOT treat it as wave-uniform.
+#[test]
+fn non_uniform_readfirstlane_inside_wave_loop_is_still_refused() {
+    let words = [
+        0xD765_0007,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v7, -1, 0
+        0xD766_0009,
+        0x0002_0EC1, // v_mbcnt_hi_u32_b32 v9, -1, v7  (forces wave32 exchange)
+        0x2C0E_0086, // v_lshrrev_b32 v7, 6, v0          (wave index 0..3)
+        0x7E10_0300, // v_mov_b32 v8, v0                 (NON-UNIFORM per-lane seed!)
+        0xBE80_047E, // s_mov_b64 s[0:1], exec
+        0x7DAA_0E80, // v_cmpx_ne_u32 exec, 0, v7        (waves 1..3 enter)
+        0xBF88_000A, // s_cbranch_execz +10 -> restore
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0xBE92_0380, // s_mov_b32 s18, 0
+        // loop header:
+        0x7E22_0508, // v_readfirstlane_b32 s17, v8      (reads non-uniform v8!)
+        0x8112_8112, // s_add_i32 s18, s18, 1
+        0x4A10_1011, // v_add_nc_u32 v8, s17, v8
+        0xBE90_047E, // s_mov_b64 s[16:17], exec
+        0x7DA4_0E12, // v_cmpx_eq_u32 exec, s18, v7
+        0x8A86_7E06, // s_andn2_b64 s[6:7], s[6:7], exec
+        0x87FE_0610, // s_and_b64 exec, s[16:17], s[6:7]
+        0xBF85_FFF8, // s_cbranch_scc1 -8 -> loop header
+        // restore:
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 8 << 8, // buffer_store_dword v8, off, s[8:11], 0
+    ];
+    let native = native_of(&words, true, 256);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let err = lowered(&native, &p, &HashSet::new()).expect_err("non-uniform v_readfirstlane must fail");
+    assert!(
+        matches!(err, ShaderError::Unsupported { what, .. } if what == "a first-lane read where not every lane runs"),
+        "unexpected error: {err:?}"
+    );
+}
+
+/// A compute shader reading a 4-dword buffer/BVH descriptor dynamically from `ResourceHeap`
+/// solely for its 40-bit title address (`SLOT_VIEW_ADDRESSES`, as in the shadow-mask ray
+/// traversal shaders) lowers cleanly and declares `SLOT_VIEW_ADDRESSES` in `root_srvs`.
+#[test]
+fn dynamic_resource_heap_descriptor_address_uses_view_address_table() {
+    // Note: `native_of` clobbers `s5` with `0`, so place `ResourceHeap` in `s6` (`user_data: 6`).
+    let words = [
+        0xBE87_0380, // s_mov_b32 s7, 0 (pair s[6:7] = ResourceHeap base)
+        0x8F0D_8500, // s_lshl_b32 s13, s0, 5 (slot index * 32)
+        0xF408_0403,
+        0x1A00_0000, // s_load_dwordx4 s[16:19], s[6:7], s13
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x8711_FF11,
+        0x0000_FFFF, // s_and_b32 s17, s17, 0x0000ffff
+        0x8810_1110, // s_or_b32 s16, s16, s17
+        0x7E04_0210, // v_mov_b32 v2, s16
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 2 << 8, // buffer_store_dword v2, off, s[8:11], 0
+    ];
+    let mut native = native_of(&words, false, 32);
+    native.layout.push(RootParam {
+        root: RootType::ResourceHeap,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data: 6,
+        slot: 0,
+    });
+    if let StageIo::Cs(ref mut cs) = native.io {
+        cs.rsrc2 = 7 << 1; // 7 user SGPRs: s0..s6
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new())
+        .expect("dynamic ResourceHeap view_address must lower");
+    assert!(
+        shader.root_srvs.contains(&super::SLOT_VIEW_ADDRESSES),
+        "expected SLOT_VIEW_ADDRESSES in root_srvs: {:?}",
+        shader.root_srvs
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+/// A native 32-lane console compute shader that computes a complement lane mask (`~exec_lo`,
+/// which holds lanes outside EXEC) inside a per-lane skip and reads it as data (`s_bcnt1_i32_b32`)
+/// records `need(made)` on `MASK_ELSEWHERE` and succeeds once the enclosing skip is widened
+/// wave-wide (zero barriers on a native 32-lane host).
+#[test]
+fn native_wave32_mask_elsewhere_widens_without_barriers() {
+    let words = [
+        0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+        0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+        0xBF88_0005, // s_cbranch_execz +5 -> restore
+        0xBE86_077E, // s_not_b32 s6, exec_lo       (holds lanes outside EXEC -> not in st.active!)
+        0xBE87_1706, // s_bcnt1_i32_b32 s7, s6      (reads mask as data -> MASK_ELSEWHERE until widened)
+        0x7E0A_0207, // v_mov_b32 v5, s7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 5 << 8, // buffer_store_dword v5, off, s[8:11], 0
+        // restore:
+        0xBEFE_030D, // s_mov_b32 exec_lo, s13
+    ];
+    let native = native_of(&words, false, 32);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let branch = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .expect("the skip");
+    lower::take_needs();
+    let per_lane = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&per_lane, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE),
+        "expected MASK_ELSEWHERE before widening, got: {:?}",
+        per_lane.err()
+    );
+    let st = structure::structure(&p).expect("structure");
+    assert_eq!(
+        lower::branches_around(&st, &lower::take_needs()),
+        Some(vec![branch])
+    );
+    let shader = lowered(&native, &p, &HashSet::from([branch]))
+        .expect("native wave32 MASK_ELSEWHERE must lower once widened");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // When s0 = 10, 10 lanes enter the body; ~exec_lo has 32 - 10 = 22 lanes set!
+    let Some(got) = on_the_card(&shader, [10, 0]) else { return };
+    assert_eq!(got, 22, "popcount(~exec_lo) for 10 active lanes of a 32-lane wave");
+}
