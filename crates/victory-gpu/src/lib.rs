@@ -86,10 +86,13 @@ mod texback;
 pub use backreads::{
     BackObservation, BackPolicy, PageTransition, SelectiveDecision, SelectivePageMap,
 };
+pub use device::unknown_pipeline_calls;
 #[cfg(windows)]
-pub use draw::texture_stage_budget;
+pub use draw::{MAX_GATHER_CUTS, should_cut_for_gather, texture_stage_budget};
 #[cfg(windows)]
-pub use host::{can_bury, on_failure, vram_idle_ms};
+pub use host::{can_bury, card_hash_dispatch_groups, on_failure, vram_idle_ms};
+#[cfg(windows)]
+pub use indirect::compute_dispatch_x_chunks;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

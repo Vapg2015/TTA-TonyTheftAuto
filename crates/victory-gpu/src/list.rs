@@ -343,6 +343,55 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// Lazily cuts `this` into a fresh host command list segment when a burst of
+/// scattered indirect draws follows a storing dispatch or draw (`VICTORY_INDIRECT_GATHER_SPLIT=1`),
+/// so the new segment's prelude gathers those draws into a single compute
+/// clamp pass without introducing any memory wait.
+#[cfg(windows)]
+fn maybe_cut_for_gather(
+    this: This,
+    spec: (u32, u32, u32),
+    address: u64,
+    counter: Option<u64>,
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let earlier = list.earlier.len();
+    let wants = {
+        let Some(current) = list.host.as_ref() else {
+            return;
+        };
+        if current.untouched() {
+            return;
+        }
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.wants_gather_cut(current, spec, address, counter, earlier)
+    };
+    if !wants {
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        return;
+    };
+    if let Some(done) = list.host.replace(fresh) {
+        done.close();
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::draw::GATHER_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 #[cfg(windows)]
@@ -1789,6 +1838,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        maybe_cut_for_gather(this, (kind, stride, max), address, counter);
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });

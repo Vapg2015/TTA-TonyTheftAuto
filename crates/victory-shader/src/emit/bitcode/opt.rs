@@ -52,11 +52,40 @@ pub const LOADS: u32 = 16;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
-/// Not a pass over the module either: the lowering reads the dwords of one
-/// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
-/// `global_load_dwordx2` to `x4`) by one call for every four of them, not
-/// by a call each (`lower.rs`, `raw_dwords`). The same bytes are read.
+/// Wide raw buffer loads: the lowering reads the dwords of one console load
+/// (`s_buffer_load_dwordx2` to `x16` from an SRV, a `global_load_dwordx2` to
+/// `x4`) by one call for every four of them (`lower.rs`, `raw_dwords`), and
+/// after [`DEAD`] removes unread extracts, [`Module::trim_wide_raw_loads`]
+/// trims dead leading and trailing dwords off each `dx.op.rawBufferLoad.*`
+/// call (narrowing its mask and advancing its byte address when leading
+/// dwords are dead) so a wide load never touches bytes beyond its live
+/// components (for example, a 3-dword struct loaded via
+/// `s_buffer_load_dwordx4` at byte 328 of a 340-byte view shrinks from
+/// `mask = 15` to `mask = 7`).
 pub const WIDE: u32 = 64;
+
+/// Computes the minimal contiguous DXIL component prefix `(dword_shift, new_mask)`
+/// for a `dx.op.rawBufferLoad.*` call whose original mask is `orig_mask`
+/// (`1`, `3`, `7`, or `15`) and whose surviving `Extract` users touch only the
+/// components in `used_mask` (bits `0..4`).
+///
+/// Returns `Some((dword_shift, new_mask))` when dead leading and/or trailing
+/// dwords can be removed without reading outside the live span, or `None` when
+/// the load is already tight or `used_mask` is empty/out of range.
+pub fn wide_raw_load_trim(orig_mask: u8, used_mask: u8) -> Option<(u32, u8)> {
+    let live = used_mask & 0x0f;
+    if orig_mask <= 1 || orig_mask > 15 || live == 0 || (live & !orig_mask) != 0 {
+        return None;
+    }
+    let lo = live.trailing_zeros();
+    let hi = 31 - u32::from(live).leading_zeros();
+    let span = hi - lo + 1;
+    let new_mask = (1u8 << span) - 1;
+    if lo == 0 && new_mask == orig_mask {
+        return None;
+    }
+    Some((lo, new_mask))
+}
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -241,6 +270,179 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+        if passes & WIDE != 0 && self.trim_wide_raw_loads() {
+            if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+                self.merge(passes);
+            }
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
+        }
+    }
+
+    /// [`WIDE`]: shrinks multi-component `dx.op.rawBufferLoad.*` calls (raw
+    /// byte-address buffers with `elementOffset = undef`, opcode `139`) whose
+    /// leading or trailing components have no surviving `Extract` users after
+    /// [`DEAD`]. This guarantees a wide load never reads dead trailing bytes
+    /// past a view's end (which can zero the entire vector load on discrete
+    /// GPUs) nor dead leading bytes before the first live component.
+    fn trim_wide_raw_loads(&mut self) -> bool {
+        let reached = self.reached();
+        // Identify candidate multi-dword rawBufferLoad calls in reachable blocks.
+        let mut candidates: HashMap<u32, (u8, u64)> = HashMap::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if args.len() != 6 || !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+                    continue;
+                }
+                // Opcode 139 (`RawBufferLoad`), `elementOffset == undef` (raw byte-address buffer).
+                if self.int_k(args[0]) != Some((32, 139)) {
+                    continue;
+                }
+                let V::Const(elem_off) = args[3] else {
+                    continue;
+                };
+                if !matches!(self.consts[elem_off as usize].1, Const::Undef) {
+                    continue;
+                }
+                if self.int_bits(self.type_of(args[2])) != Some(32) {
+                    continue;
+                }
+                let Some((8, orig_mask)) = self.int_k(args[4]) else {
+                    continue;
+                };
+                if orig_mask <= 1 || orig_mask > 15 {
+                    continue;
+                }
+                let orig_align = self.int_k(args[5]).map_or(4, |(_, a)| a.max(1));
+                candidates.insert(i, (orig_mask as u8, orig_align));
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        // Collect surviving component uses across all reachable blocks.
+        struct UseInfo {
+            used_mask: u8,
+            unsafe_use: bool,
+            extracts: Vec<u32>,
+        }
+        let mut uses: HashMap<u32, UseInfo> = candidates
+            .keys()
+            .map(|&i| {
+                (
+                    i,
+                    UseInfo {
+                        used_mask: 0,
+                        unsafe_use: false,
+                        extracts: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &u in blk.phis.iter().chain(&blk.body) {
+                match &self.insts[u as usize].op {
+                    Op::Extract(V::Inst(r), k) if uses.contains_key(r) => {
+                        let info = uses.get_mut(r).expect("checked");
+                        if *k < 4 {
+                            info.used_mask |= 1u8 << *k;
+                            info.extracts.push(u);
+                        } else {
+                            // e.g. ResRet field 4 (CheckAccessFullyMapped status): leave intact.
+                            info.unsafe_use = true;
+                        }
+                    }
+                    op => {
+                        for_each_operand(op, |v| {
+                            if let V::Inst(r) = v
+                                && let Some(info) = uses.get_mut(&r)
+                            {
+                                info.unsafe_use = true;
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(r), ..)) = blk.term
+                && let Some(info) = uses.get_mut(&r)
+            {
+                info.unsafe_use = true;
+            }
+        }
+        // Decide which candidate calls shrink.
+        let mut trims: HashMap<u32, (u32, u8, u64, Vec<u32>)> = HashMap::new();
+        for (&i, &(orig_mask, orig_align)) in &candidates {
+            let Some(info) = uses.remove(&i) else {
+                continue;
+            };
+            if info.unsafe_use {
+                continue;
+            }
+            if let Some((lo, new_mask)) = wide_raw_load_trim(orig_mask, info.used_mask) {
+                trims.insert(i, (lo, new_mask, orig_align, info.extracts));
+            }
+        }
+        if trims.is_empty() {
+            return false;
+        }
+        let i32_ty = self.int(32);
+        for b in 0..self.blocks.len() {
+            if !reached[b] {
+                continue;
+            }
+            if !self.blocks[b].body.iter().any(|i| trims.contains_key(i)) {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut next = Vec::with_capacity(body.len());
+            for i in body {
+                if let Some((lo, new_mask, orig_align, extracts)) = trims.remove(&i) {
+                    let mask_val = self.i8(new_mask);
+                    let align_fix = (lo > 0 && orig_align > 4 && (4 * u64::from(lo)) % orig_align != 0)
+                        .then(|| self.i32(4));
+                    if lo > 0 {
+                        let off_val = self.i32(4 * lo);
+                        let orig_addr = match &self.insts[i as usize].op {
+                            Op::Call(_, args) => args[2],
+                            _ => unreachable!(),
+                        };
+                        let add_id = self.insts.len() as u32;
+                        self.insts.push(super::Inst {
+                            ty: i32_ty,
+                            op: Op::Bin(Bin::Add, orig_addr, off_val),
+                        });
+                        next.push(add_id);
+                        if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                            args[2] = V::Inst(add_id);
+                            if let Some(al) = align_fix {
+                                args[5] = al;
+                            }
+                        }
+                        for u in extracts {
+                            if let Op::Extract(_, idx) = &mut self.insts[u as usize].op {
+                                *idx -= lo;
+                            }
+                        }
+                    }
+                    if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                        args[4] = mask_val;
+                    }
+                }
+                next.push(i);
+            }
+            self.blocks[b].body = next;
+        }
+        true
     }
 
     /// Per function: what a call of it does.
@@ -2141,5 +2343,120 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn wide_raw_load_trim_matrix() {
+        // Run 277 water case: x4 load with dead 4th dword -> mask 7 (bytes 0..12 only).
+        assert_eq!(wide_raw_load_trim(15, 0b0111), Some((0, 7)));
+        assert_eq!(wide_raw_load_trim(15, 0b0011), Some((0, 3)));
+        assert_eq!(wide_raw_load_trim(15, 0b0001), Some((0, 1)));
+        // Dead leading dwords shift address and compact extracts.
+        assert_eq!(wide_raw_load_trim(15, 0b1110), Some((1, 7)));
+        assert_eq!(wide_raw_load_trim(15, 0b0110), Some((1, 3)));
+        assert_eq!(wide_raw_load_trim(15, 0b1100), Some((2, 3)));
+        assert_eq!(wide_raw_load_trim(15, 0b0100), Some((2, 1)));
+        assert_eq!(wide_raw_load_trim(15, 0b1000), Some((3, 1)));
+        // Hole with dead trailing/leading edges trims edges only.
+        assert_eq!(wide_raw_load_trim(15, 0b0101), Some((0, 7)));
+        assert_eq!(wide_raw_load_trim(15, 0b1010), Some((1, 7)));
+        // Already tight or empty/invalid masks stay untouched.
+        assert_eq!(wide_raw_load_trim(15, 0b1111), None);
+        assert_eq!(wide_raw_load_trim(15, 0b1001), None);
+        assert_eq!(wide_raw_load_trim(15, 0), None);
+        assert_eq!(wide_raw_load_trim(1, 0b0001), None);
+        assert_eq!(wide_raw_load_trim(3, 0b0100), None);
+    }
+
+    #[test]
+    fn trim_wide_raw_loads_shrinks_trailing_and_leading_dead_dwords() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let f32t = m.float();
+        let void = m.void();
+        let i8_ptr = m.ptr(i8t);
+        let handle_t = m.named_struct("dx.types.Handle", vec![i8_ptr]);
+        let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let raw_load_ty = m.func_ty(res_ret, vec![i32t, handle_t, i32t, i32t, i8t, i32t]);
+        m.ptr(raw_load_ty);
+        let raw_load = m.function("dx.op.rawBufferLoad.f32", raw_load_ty, Some(Attr::ReadOnly), false);
+        let store_ty = m.func_ty(void, vec![i32t, f32t]);
+        m.ptr(store_ty);
+        let store = m.function("dx.op.bufferStore.f32", store_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+
+        let h = m.undef(handle_t);
+        let u = m.undef(i32t);
+        let op139 = m.i32(139);
+        let mask15 = m.i8(15);
+        let al4 = m.i32(4);
+
+        // Case 1: 4-dword load at byte 328 where dword 3 is dead -> mask 7 at byte 328.
+        let addr_trail = m.i32(328);
+        let r_trail = m.call(b, raw_load, vec![op139, h, addr_trail, u, mask15, al4]);
+        let x0 = m.extract(b, r_trail, 0);
+        let x1 = m.extract(b, r_trail, 1);
+        let x2 = m.extract(b, r_trail, 2);
+        let _dead3 = m.extract(b, r_trail, 3);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        m.call(b, store, vec![k0, x0]);
+        m.call(b, store, vec![k1, x1]);
+        m.call(b, store, vec![k2, x2]);
+
+        // Case 2: 4-dword load at byte 100 where dwords 0 and 3 are dead -> mask 3 at byte 104,
+        // extracts shifted from (1, 2) to (0, 1).
+        let addr_mid = m.i32(100);
+        let r_mid = m.call(b, raw_load, vec![op139, h, addr_mid, u, mask15, al4]);
+        let _dead0 = m.extract(b, r_mid, 0);
+        let y1 = m.extract(b, r_mid, 1);
+        let y2 = m.extract(b, r_mid, 2);
+        let _dead_y3 = m.extract(b, r_mid, 3);
+        let k3 = m.i32(3);
+        let k4 = m.i32(4);
+        m.call(b, store, vec![k3, y1]);
+        m.call(b, store, vec![k4, y2]);
+
+        // Case 3: structured buffer load (`elementOffset` is NOT undef) must NOT be shifted.
+        let elem0 = m.i32(0);
+        let addr_struct = m.i32(16);
+        let r_struct = m.call(b, raw_load, vec![op139, h, addr_struct, elem0, mask15, al4]);
+        let z1 = m.extract(b, r_struct, 1);
+        let k5 = m.i32(5);
+        m.call(b, store, vec![k5, z1]);
+
+        m.terminate(b, Term::Ret);
+        m.optimise(ALL);
+
+        let loads: Vec<(Option<u64>, Option<u64>)> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => {
+                    Some((m.int_k(args[2]).map(|k| k.1), m.int_k(args[4]).map(|k| k.1)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            loads,
+            vec![(Some(328), Some(7)), (Some(104), Some(3)), (Some(16), Some(15))]
+        );
+        // Extracts from `r_mid` were renumbered from 1, 2 to 0, 1.
+        let mid_extracts: Vec<u32> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| match m.insts[i as usize].op {
+                Op::Extract(v, idx) if v == r_mid => Some(idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mid_extracts, vec![0, 1]);
+        m.write();
     }
 }

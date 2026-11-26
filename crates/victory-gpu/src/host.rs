@@ -1391,6 +1391,11 @@ pub(crate) fn dred_on() -> bool {
 /// budget buffers, a run late).
 static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Indirect compute dispatches since the last frame line: `[0]` largest raw X
+/// group count asked (within `GROUPS`), `[1]` number of indirect compute
+/// records asking for more than D3D12's 65,535-group X limit (clamped to 65,535).
+static CS_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
 /// before). The clamp charges it with atomics, at least two in a row for
@@ -1608,6 +1613,9 @@ struct CardWork {
     fetch: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// Whether `pso` is [`CARD_COMPARE_WIDE`] (64 threads per 64 KiB piece)
+    /// rather than legacy [`CARD_COMPARE`] (1 thread per piece).
+    wide: bool,
     /// One dword per piece compared, set where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
@@ -1698,6 +1706,100 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (compare == 2u) hashes.Store4(piece * 16u, h);
     } else {
         hashes.Store4(piece * 16u, h);
+    }
+}
+"#;
+
+/// Whether the card memory hash/compare compute shader uses 64 threads per
+/// 64 KiB piece ([`CARD_COMPARE_WIDE`]; `VICTORY_CARD_HASH_WIDE`, on by
+/// default; `0` selects the legacy 1-thread-per-piece [`CARD_COMPARE`]).
+///
+/// Startup-only switch: never toggled mid-run because changing the digest
+/// formula invalidates previously stored piece hashes and would flag every
+/// piece as dirty.
+pub(crate) fn card_hash_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH_WIDE").is_none_or(|v| v != "0"))
+}
+
+/// Thread-group count in X dispatched for hashing/comparing `pieces` 64 KiB
+/// pieces: one 64-thread group per piece (capped at the D3D12 limit 65,535,
+/// with the shader looping `i += groups`) when `wide` is true, or one thread
+/// per piece (`pieces.div_ceil(64)`) in legacy mode.
+pub fn card_hash_dispatch_groups(pieces: u32, wide: bool) -> u32 {
+    if pieces == 0 {
+        return 0;
+    }
+    if wide {
+        pieces.min(65_535)
+    } else {
+        pieces.div_ceil(64)
+    }
+}
+
+/// Parallel card-memory hash/compare shader: **64 threads per 64 KiB piece**
+/// (one 64-lane group per piece, looping `i += groups` when `pieces > 65535`).
+///
+/// Each lane reads coalesced 16-byte chunks spaced 1,024 bytes apart (64
+/// iterations per 64 KiB piece instead of 4,096 serial loads on a single
+/// lane), then combines all 64 lane digests via a non-commutative
+/// `groupshared` tree reduction so swapping any two 16-byte chunks across
+/// lanes changes the 128-bit digest. Output layout (`hashes`, `differs`, and
+/// `compare` modes `0`/`1`/`2`) matches [`CARD_COMPARE`] and [`CARD_FETCH`].
+pub(crate) const CARD_COMPARE_WIDE: &str = r#"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint first;    // the first piece
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint pieces;
+    uint out_at;   // the first piece's dword in `differs`, in bytes
+    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint groups;   // groups dispatched (min(pieces, 65535))
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 acc[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    [loop]
+    for (uint i = group.x; i < pieces; i += groups) {
+        uint piece = first + i;
+        uint lo = piece * 65536u;
+        lo = lo > skew ? lo - skew : 0u;
+        uint hi = min((piece + 1u) * 65536u - skew, size);
+        lo = lo & ~15u;
+        hi = (hi + 15u) & ~15u;
+        uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu)
+                ^ (t * uint4(0x27D4EB2Fu, 0x165667B1u, 0x9E3779B1u, 0x85EBCA77u));
+        [loop]
+        for (uint at = lo + t * 16u; at < hi; at += 1024u) {
+            h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15u);
+        }
+        acc[t] = h;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (t < s) {
+                uint4 o = acc[t + s];
+                uint4 v = (acc[t] ^ o.yzwx) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+                acc[t] = v.zwxy ^ (v >> 13u) ^ (o * uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu));
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (t == 0u) {
+            uint4 digest = acc[0];
+            if (compare != 0u) {
+                differs.Store(out_at + i * 4u, any(digest != hashes.Load4(piece * 16u)) ? 1u : 0u);
+                if (compare == 2u) hashes.Store4(piece * 16u, digest);
+            } else {
+                hashes.Store4(piece * 16u, digest);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
 }
 "#;
@@ -3985,13 +4087,15 @@ impl Host {
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let wide = card_hash_wide();
+        let source = if wide { CARD_COMPARE_WIDE } else { CARD_COMPARE };
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
         unsafe {
             D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 windows::core::s!("card compare"),
                 None,
                 None,
@@ -4023,12 +4127,19 @@ impl Host {
                 },
                 ..Default::default()
             })?;
+            tracing::info!(
+                wide,
+                "card memory hash/compare compute shader compiled (VICTORY_CARD_HASH_WIDE={}: {})",
+                u8::from(wide),
+                if wide { "64 threads/piece" } else { "1 thread/piece" }
+            );
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
                 fetch: list()?,
                 root,
                 pso,
+                wide,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
@@ -4264,9 +4375,16 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     let shot_span = crate::shot::span_begin(list);
                     // Where the next range lies in the landing buffer.
+                    // Batch all copies first, issue one batched barrier for
+                    // all hashed copies, and then dispatch all hash passes
+                    // back-to-back so the GPU overlaps small 1-2 piece
+                    // dispatches across distinct buffers instead of
+                    // serialising Copy -> Barrier -> Compute per buffer.
                     let mut at = 0u64;
+                    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                    let mut any_hash = false;
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, size)) = shadow.card_sides() else {
+                        let Some((staging, before, _size)) = shadow.card_sides() else {
                             continue;
                         };
                         for &(a, b) in ranges {
@@ -4278,40 +4396,54 @@ impl Host {
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-                        let Some(before) = before else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        if !ranges.is_empty() {
-                            list.ResourceBarrier(&[transition(
-                                &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            )]);
+                        if before.is_some() {
+                            any_hash = true;
+                            if !ranges.is_empty() {
+                                barriers.push(transition(
+                                    &shadow.buffer,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                ));
+                            }
                         }
+                    }
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(&barriers);
+                    }
+                    if any_hash {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            let constants = [run.first, run.skew, shadow.card_hashed().unwrap_or(size) as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces.div_ceil(64), 1, 1);
+                        for (shadow, ranges) in &dirty {
+                            let Some((_, Some(before), size)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                                vec![shadow.card_run(0, usize::MAX)]
+                            } else {
+                                ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                            };
+                            // The same pieces in fewer passes (`rehash_runs`).
+                            let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
+                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                            let hashed = shadow.card_hashed().unwrap_or(size) as u32;
+                            for run in runs {
+                                let groups = card_hash_dispatch_groups(run.pieces, work.wide);
+                                if groups == 0 {
+                                    continue;
+                                }
+                                if work.wide {
+                                    let constants = [run.first, run.skew, hashed, run.pieces, 0, 0, groups];
+                                    list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                                } else {
+                                    let constants = [run.first, run.skew, hashed, run.pieces, 0, 0];
+                                    list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                                }
+                                list.Dispatch(groups, 1, 1);
+                            }
                         }
                     }
                     crate::cardmeter::end(list, timed);
@@ -4402,12 +4534,22 @@ impl Host {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
+                        let groups = card_hash_dispatch_groups(r.span.pieces, work.wide);
+                        if groups == 0 {
+                            continue;
+                        }
                         let hashed = r.shadow.card_hashed().unwrap_or(size) as u32;
-                        let constants = [r.span.first, r.span.skew, hashed, r.span.pieces, r.at * 4, if flown { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        let mode = if flown { 2 } else { 1 };
+                        if work.wide {
+                            let constants = [r.span.first, r.span.skew, hashed, r.span.pieces, r.at * 4, mode, groups];
+                            list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                        } else {
+                            let constants = [r.span.first, r.span.skew, hashed, r.span.pieces, r.at * 4, mode];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        }
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
+                        list.Dispatch(groups, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -6610,6 +6752,11 @@ impl HostList {
         self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
     }
 
+    /// Whether this host list has already closed indirect argument gathering.
+    pub(crate) fn gather_closed(&self) -> bool {
+        self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed
+    }
+
     /// A slot for the record at `offset` of the host copy `src` in the
     /// scratch buffer the list's prelude fills (`crate::indirect::gather`,
     /// which checked the record): the buffer and the slot's place in it.
@@ -6920,9 +7067,12 @@ impl HostList {
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 let words = at as *mut u32;
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
+                let (cs_largest, cs_over) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
                 MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
-                for k in 0..3 {
+                CS_GROUPS[0].fetch_max(u64::from(cs_largest), Ordering::Relaxed);
+                CS_GROUPS[1].fetch_add(u64::from(cs_over), Ordering::Relaxed);
+                for k in 0..5 {
                     words.add(k).write_volatile(0);
                 }
             })));
@@ -6956,7 +7106,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
@@ -6997,7 +7147,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 8);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -7899,10 +8049,13 @@ impl Meter {
         tracing::info!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
         );
-        // (Run 200 counted indirect compute records asking for 77,000 to
-        // 98,000 groups in x, 0.2 to 0.8 a frame, cut to the 65,535 one
-        // dispatch runs; the counter went when the clamp's budget moved to
-        // the card's memory.)
+        let cs_largest = CS_GROUPS[0].swap(0, Ordering::Relaxed);
+        let cs_over = CS_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+        if cs_largest > 65535 || cs_over > 0.0 {
+            tracing::info!(
+                "indirect compute dispatches: the largest X group count asked for {cs_largest} (run: at most 65535), {cs_over:.2}/frame exceeded 65535"
+            );
+        }
         {
             let [texture_us, slots] = [0, 1].map(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed));
             tracing::info!(
@@ -7937,8 +8090,9 @@ impl Meter {
             if passes + compares > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
-                    if rehash_runs() { "on" } else { "off" }
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}; VICTORY_CARD_HASH_WIDE={}), {compares:.0} compare passes",
+                    if rehash_runs() { "on" } else { "off" },
+                    u8::from(card_hash_wide())
                 );
             }
         }

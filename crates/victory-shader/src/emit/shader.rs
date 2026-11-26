@@ -450,7 +450,11 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // Include `WIDE` so `trim_wide_raw_loads` runs after `DEAD` and
+        // narrows any multi-dword `rawBufferLoad` with dead leading/trailing
+        // components before bitcode is emitted.
+        let passes =
+            super::shader_opt() & (super::bitcode::opt::MODULE | super::bitcode::opt::WIDE);
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

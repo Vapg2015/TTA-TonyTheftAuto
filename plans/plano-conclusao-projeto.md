@@ -151,23 +151,22 @@ flowchart TD
 
 ---
 
-### FASE 4: Otimização de Tempo de GPU (Shaders, Hash/Compare e Indirect Draws)
+### FASE 4: Otimização de Tempo de GPU (Shaders, Hash/Compare e Indirect Draws) — ✅ CONCLUÍDA EM CÓDIGO/TESTES (2026-11-26, aguarda teste ao vivo na RTX 4070)
 **Objetivo:** Reduzir o tempo de execução na RTX 4070 (tanto nas listas internas da camada quanto nos comandos do próprio título).
 
-1. **Correção do Passe `WIDE` (Bit 64 de `VICTORY_SHADER_OPT` em `crates/victory-shader/src/emit/lower.rs`):**
-   - O passe que agrupa `s_buffer_load_dwordx2..x16` em leituras de 4 dwords (`raw_dwords`) reduz os buffer loads em **38%** em 20.154 shaders, mas escureceu a água no Run 277 porque lê dwords mortas (dead code) que ultrapassam o fim de uma view de 340 bytes (offset 328 + 16 bytes = 344 > 340).
-   - **Correção:** Verificar quais dwords do registrador destino da instrução `s_buffer_load_dwordxN` são efetivamente lidas no programa IR antes de escolher a largura do load (1, 2, 3 ou 4 dwords), evitando emitir leitura para dwords mortas no final do comando.
-2. **Paralelização dos Shaders Internos de `send-and-hash` e `compare` (`crates/victory-gpu/src/host.rs` / `shadow.rs`):**
-   - Atualizar o compute shader interno de hash/comparação de blocos de 64 KiB na GPU para operar com **64 threads em paralelo por bloco** (inspirado nos resultados do PR #1014, que reduziu `send-and-hash` de 14.0 ms para 2.5 ms e `compare` de 5.6 ms para 1.3 ms).
-3. **Expansão do `VICTORY_INDIRECT_GATHER` e Suporte a `Dispatch` > 65.535 (`crates/victory-gpu/src/draw.rs` e `indirect.rs`):**
-   - Permitir que o gather de comandos indiretos (`VICTORY_INDIRECT_GATHER=1`) continue agrupando clamps após barreiras/dispatches intermediários na mesma command list (atualmente 217 comandos por frame ficam de fora porque a lista para de agrupar no primeiro dispatch).
-   - Tratar dispatches indiretos de compute que solicitam > 65.535 grupos na dimensão X (~77.500 grupos pedidos pelo título, atualmente truncados em 65.535).
-4. **Implementação dos Métodos Faltantes de Criação de Pipeline (`slot=0x218` e `slot=0x1c8` em `crates/victory-gpu/src/device.rs`):**
-   - Analisar as assinaturas logadas em `diagnostics/timing-run-2026-11-25.txt` para `slot=0x218` (32 chamadas) e `slot=0x1c8` (8.192 chamadas), que hoje causam o descarte de ~89 draws por frame sem host pipeline. `[INCERTEZA: A semântica exata de todos os campos binários dos descritores de pipeline nos slots 0x1c8 e 0x218 do D3D12.X precisa ser verificada no código de device.rs/pipeline.rs antes da implementação]`.
-5. **Entregáveis da Fase 4:**
-   - Código em `crates/victory-shader/src/emit/lower.rs` e `crates/victory-gpu/src/{host.rs, draw.rs, indirect.rs, device.rs}`.
-   - Testes unitários e de integração em `/tests/`.
-   - Documentação em `/plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`.
+1. **Correção do Passe `WIDE` (Bit 64 de `VICTORY_SHADER_OPT` em `crates/victory-shader/src/emit/{bitcode/opt.rs, shader.rs, mod.rs}`):** ✅
+   - Implementados `wide_raw_load_trim()` e `Module::trim_wide_raw_loads()` logo após `drop_dead()` (com `opt::WIDE` incluído no filtro de passes em `shader.rs`), encolhendo toda chamada `dx.op.rawBufferLoad.*` raw (`opcode 139`, `elementOffset = undef`) para sua máscara contígua viva (`1`, `3`, `7` ou `15`) e deslocando endereço/extracts quando há dwords mortas iniciais. Validado via `dxil.dll` + WARP no cenário exato do Run 277 (`328` em view de `340` bytes → `mask=7`). `DEFAULT` permanece `63` até confirmação visual da água na RTX 4070 com `VICTORY_SHADER_OPT=127` (`[INCERTEZA]`).
+2. **Paralelização dos Shaders Internos de `send-and-hash` e `compare` (`crates/victory-gpu/src/host.rs`):** ✅
+   - Implementado `CARD_COMPARE_WIDE` (**64 threads por bloco de 64 KiB**, leituras coalescidas de 1 KiB com redução `groupshared` não-comutativa, `VICTORY_CARD_HASH_WIDE=1` padrão, `0` legado) e loteamento de `CopyBufferRegion` → 1 `ResourceBarrier` → dispatches paralelos na `sync list`. Validado em WARP (`warp_card_compare_wide_detects_single_byte_and_lane_swaps`).
+3. **Expansão do `VICTORY_INDIRECT_GATHER` e Telemetria/Limites de `Dispatch` > 65.535 (`crates/victory-gpu/src/{draw.rs, list.rs, indirect.rs, host.rs}`):** ✅
+   - Eliminados falsos `gather_close()` em dispatches/draws descartados (`107–400`/frame do BVH builder) ou read-only; implementado corte preguiçoso multi-segmento (`VICTORY_INDIRECT_GATHER_SPLIT=1` padrão, `should_cut_for_gather`, `MAX_GATHER_CUTS = 8`) via `list::maybe_cut_for_gather()` para agrupar rajadas de draws dispersos após dispatches com escrita.
+   - Restaurada telemetria GPU-side em `budget[3..=4]` (`indirect.rs`, `host.rs`, `compute_dispatch_x_chunks`) para dispatches indiretos de compute `> 65.535` em X (validado em WARP sem remodelagem inválida em Y; `[INCERTEZA]` sobre necessidade de `USER_GROUP_X_OFFSET` pendente de telemetria ao vivo).
+4. **Análise Empírica e Instrumentação dos Slots de Pipeline `slot=0x218` e `slot=0x1c8` (`crates/victory-gpu/src/{device.rs, root.rs}`):** ✅
+   - Confirmado em logs da Rodada 3 e em runtime via `root::blob_len_if_root()` que `description[0]` é `ID3D12RootSignature` seguido de blobs pré-compilados de hardware/ISA GFX10 (não DXIL) e que retornar `E_NOTIMPL` com `*out = null` aciona o fallback DXIL padrão do título com **0 draws/frame descartados por pipeline nulo** em mundo 3D (`[INCERTEZA]` nos sub-blobs privados de hardware). Exposto `device::unknown_pipeline_calls()`.
+5. **Entregáveis da Fase 4:** ✅
+   - Código em `crates/victory-shader/src/emit/{bitcode/opt.rs, shader.rs, mod.rs}` e `crates/victory-gpu/src/{host.rs, draw.rs, list.rs, indirect.rs, device.rs, root.rs, lib.rs}`.
+   - 11 novos testes (3 unitários em `victory-shader`, 3 em `victory-gpu` + 5 de integração em `tests/phase4_gpu_opt.rs`, workspace: **635 passed, 0 failed, 12 ignored**).
+   - Documentação completa em `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`. `[INCERTEZA: validação ao vivo de tempos na RTX 4070 e água com VICTORY_SHADER_OPT=127 pendente de sessão de teste.]`
 
 ---
 

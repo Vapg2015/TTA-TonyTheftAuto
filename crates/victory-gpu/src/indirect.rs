@@ -73,6 +73,8 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+groupshared uint cs_largest_asked;
+groupshared uint cs_over_count;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -94,11 +96,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint dst_at = id.x * stride;
     uint cost = 0;
     uint asked = 0;
+    uint cs_asked = 0;
+    uint cs_over = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        cs_largest_asked = 0;
+        cs_over_count = 0;
     }
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -126,7 +132,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
-        uint3 g = min(src_args.Load3(src_at), uint3(65535u, 65535u, 65535u));
+        uint3 raw_g = src_args.Load3(src_at);
+        if (raw_g.x <= GROUPS) {
+            cs_asked = raw_g.x;
+            if (raw_g.x > 65535u) {
+                cs_over = 1u;
+            }
+        }
+        uint3 g = min(raw_g, uint3(65535u, 65535u, 65535u));
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
@@ -156,6 +169,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint was;
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+    }
+    if (active && kind == 2) {
+        uint was;
+        InterlockedMax(cs_largest_asked, cs_asked, was);
+        InterlockedAdd(cs_over_count, cs_over, was);
     }
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
@@ -199,6 +217,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
+    }
+    if (gi == 0 && kind == 2 && n > 0) {
+        uint was;
+        budget.InterlockedMax(12, cs_largest_asked, was);
+        budget.InterlockedAdd(16, cs_over_count, was);
     }
     if (!active) {
         return;
@@ -306,6 +329,18 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         })?;
         Ok(Clamp { root, pso })
     }
+}
+
+/// Splits a requested 1D compute dispatch X group count against D3D12's
+/// hardware per-dimension ceiling (`65,535`), returning `(clamped_x, overflow_x)`.
+///
+/// D3D12 `ExecuteIndirect` cannot run more than `65,535` groups in X in a
+/// single dispatch without shader-side `SV_GroupID.x` base-offset rebasing
+/// (never reshaped into Y because RDNA compute shaders index linearly on
+/// `groupId.x`).
+pub fn compute_dispatch_x_chunks(groups_x: u32) -> (u32, u32) {
+    const LIMIT: u32 = 65_535;
+    (groups_x.min(LIMIT), groups_x.saturating_sub(LIMIT))
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
@@ -670,7 +705,7 @@ pub(crate) fn record_gathers(l: &ID3D12GraphicsCommandList, sets: &[GatherSet], 
     };
     // SAFETY: a live buffer.
     let at = unsafe { budget.GetGPUVirtualAddress() };
-    let zeros = [0u64, 4, 8].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + offset, Value: 0 });
+    let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + offset, Value: 0 });
     // SAFETY: an open list; the budget buffer is the list's own and common
     // between its runs.
     unsafe {
@@ -1215,6 +1250,151 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+    }
+
+    /// The 64-thread-per-piece parallel compare (`crate::host::CARD_COMPARE_WIDE`),
+    /// executed on WARP: verifies unchanged buffers report 0, single-byte flips
+    /// (start, middle, end, skewed) are detected, cross-lane 16-byte chunk swaps
+    /// (`t=0 <-> t=1` and `t=0 <-> t=32`) are detected (proving non-commutative
+    /// reduction), mode `2` updates stored hashes, and `groups < pieces` loops
+    /// cleanly across pieces.
+    #[test]
+    fn warp_card_compare_wide_detects_single_byte_and_lane_swaps() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE_WIDE)
+            .expect("CARD_COMPARE_WIDE must compile on WARP");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 4;
+        const SKEW: u32 = 40;
+        let size = PIECE * (PIECES as usize - 1) + 4096;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer((PIECE * PIECES as usize) as u64);
+        let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..size).map(|i| (i * 37 + i / 251 + 11) as u8).collect();
+        // SAFETY: mapping is larger than `size`.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let run = |warp: &mut WarpHarness, mode: u32, groups: u32| -> [u32; 4] {
+            // SAFETY: open list, live buffers, shader's embedded root signature.
+            unsafe {
+                for piece in 0..PIECES as usize {
+                    differs_ptr.cast::<u32>().add(piece).write_volatile(7);
+                }
+                warp.list.SetComputeRootSignature(&compare.root);
+                warp.list.SetPipelineState(&compare.pso);
+                let constants = [0u32, SKEW, size as u32, PIECES, 0, mode, groups];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.Dispatch(groups, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: mapped buffer holds at least 4 dwords.
+            [0, 1, 2, 3].map(|p| unsafe { differs_ptr.cast::<u32>().add(p).read_volatile() })
+        };
+        // Store baseline hashes using 2 groups for 4 pieces (exercises `i += groups`).
+        assert_eq!(run(&mut warp, 0, 2), [7, 7, 7, 7]);
+        assert_eq!(run(&mut warp, 1, PIECES), [0, 0, 0, 0]);
+        assert_eq!(run(&mut warp, 1, 2), [0, 0, 0, 0]);
+        // Single-byte flip at offset 0 (piece 0) and tail (piece 3).
+        // SAFETY: offsets lie within `size`.
+        unsafe {
+            now_ptr.add(0).write_volatile(content[0] ^ 0x01);
+            now_ptr.add(size - 1).write_volatile(content[size - 1] ^ 0x80);
+        }
+        assert_eq!(run(&mut warp, 1, PIECES), [1, 0, 0, 1]);
+        // Restore both bytes.
+        // SAFETY: offsets lie within `size`.
+        unsafe {
+            now_ptr.add(0).write_volatile(content[0]);
+            now_ptr.add(size - 1).write_volatile(content[size - 1]);
+        }
+        assert_eq!(run(&mut warp, 1, PIECES), [0, 0, 0, 0]);
+        // Swap lane 1 (p1_lo + 16..32) and lane 2 (p1_lo + 32..48) strictly inside piece 1 -> only piece 1 differs.
+        // (`p1_lo` itself straddles piece 0's 16-byte-widened end because SKEW = 40 is not 16-byte aligned.)
+        let p1_lo = (PIECE - SKEW as usize) & !15;
+        let lane1 = p1_lo + 16;
+        let lane2 = p1_lo + 32;
+        let lane33 = p1_lo + 33 * 16;
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        // SAFETY: all 16-byte slices lie strictly inside piece 1.
+        unsafe {
+            std::ptr::copy_nonoverlapping(now_ptr.add(lane1), a.as_mut_ptr(), 16);
+            std::ptr::copy_nonoverlapping(now_ptr.add(lane2), b.as_mut_ptr(), 16);
+            std::ptr::copy_nonoverlapping(b.as_ptr(), now_ptr.add(lane1), 16);
+            std::ptr::copy_nonoverlapping(a.as_ptr(), now_ptr.add(lane2), 16);
+        }
+        assert_eq!(run(&mut warp, 1, PIECES), [0, 1, 0, 0]);
+        // Swap back and swap across half-group reduction boundary (lane 1 <-> lane 33).
+        // SAFETY: all 16-byte slices lie strictly inside piece 1.
+        unsafe {
+            std::ptr::copy_nonoverlapping(a.as_ptr(), now_ptr.add(lane1), 16);
+            std::ptr::copy_nonoverlapping(b.as_ptr(), now_ptr.add(lane2), 16);
+            let mut c = [0u8; 16];
+            std::ptr::copy_nonoverlapping(now_ptr.add(lane33), c.as_mut_ptr(), 16);
+            std::ptr::copy_nonoverlapping(c.as_ptr(), now_ptr.add(lane1), 16);
+            std::ptr::copy_nonoverlapping(a.as_ptr(), now_ptr.add(lane33), 16);
+        }
+        // Mode 2 flags the swap once and updates the stored hash so next compare reports 0.
+        assert_eq!(run(&mut warp, 2, 2), [0, 1, 0, 0]);
+        assert_eq!(run(&mut warp, 2, PIECES), [0, 0, 0, 0]);
+    }
+
+    /// Indirect compute records requesting `> 65,535` groups in X (within
+    /// `GROUPS`) clamp to `65,535` and record their raw maximum and overflow
+    /// count in `budget` words 3 and 4, while garbage `0xFFFF_FFFF` does not
+    /// pollute the telemetry counters.
+    #[test]
+    fn warp_indirect_compute_over_65535_clamps_and_reports_telemetry() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let (src, src_ptr, _) = warp.shared_buffer(256);
+        let (dst, dst_ptr, _) = warp.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let records: [[u32; 3]; 3] = [
+            [77_500, 1, 1],
+            [128, 2, 1],
+            [u32::MAX, 1, 1],
+        ];
+        // SAFETY: mapped buffers hold at least 256 bytes.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            for (i, r) in records.iter().enumerate() {
+                for (j, &w) in r.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 3 + j).write_volatile(w);
+                }
+            }
+        }
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src, 0),
+            None,
+            (2, 12, 3),
+            false,
+        ));
+        warp.submit_and_wait();
+        // SAFETY: mapped buffers hold the written words.
+        let out: [[u32; 3]; 3] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| unsafe { dst_ptr.cast::<u32>().add(i * 3 + j).read_volatile() })
+        });
+        let (cs_largest, cs_over) = unsafe {
+            (
+                budget_ptr.cast::<u32>().add(3).read_volatile(),
+                budget_ptr.cast::<u32>().add(4).read_volatile(),
+            )
+        };
+        assert_eq!(out[0], [65_535, 1, 1]);
+        assert_eq!(out[1], [128, 2, 1]);
+        assert_eq!(out[2], [65_535, 1, 1]);
+        assert_eq!(cs_largest, 77_500);
+        assert_eq!(cs_over, 1);
     }
 
     /// The fetch inside flights (`crate::host::CARD_FETCH`), on the software

@@ -173,6 +173,29 @@ struct RootSignature {
     blob: Vec<u8>,
 }
 
+/// If `ptr` points to one of our live `RootSignature` COM objects, returns
+/// the byte length of its serialized root-signature blob. Uses kernel-safe
+/// memory reads on Windows so foreign or unmapped pointers never fault.
+#[cfg(windows)]
+pub(crate) fn blob_len_if_root(ptr: usize) -> Option<usize> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut vtable_bytes = [0u8; std::mem::size_of::<usize>()];
+    if !crate::host::read_into(ptr as *const u8, &mut vtable_bytes) {
+        return None;
+    }
+    let vtable = usize::from_ne_bytes(vtable_bytes);
+    let expected = (&raw const FUNCTIONS).cast::<()>() as usize;
+    if vtable != expected {
+        return None;
+    }
+    // SAFETY: vtable matched our static `root::FUNCTIONS`, so `ptr` is a
+    // `RootSignature` boxed by `root::create`.
+    let root = unsafe { &*(ptr as *const RootSignature) };
+    Some(root.blob.len())
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,

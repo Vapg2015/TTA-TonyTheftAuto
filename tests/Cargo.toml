@@ -25,10 +25,15 @@ path = "phase2_submit_and_threads.rs"
 name = "phase3_streaming_and_xmem"
 path = "phase3_streaming_and_xmem.rs"
 
+[[test]]
+name = "phase4_gpu_opt"
+path = "phase4_gpu_opt.rs"
+
 [dependencies]
 victory-core.workspace = true
 victory-gpu.workspace = true
 victory-hle.workspace = true
+victory-shader.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -753,6 +753,7 @@ dependencies = [
  "victory-core",
  "victory-gpu",
  "victory-hle",
+ "victory-shader",
 ]
 
 [[package]]

@@ -346,25 +346,44 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// Cumulative calls to the two unimplemented precompiled-PSO creation slots:
+/// `[0]` = `slot=0x1c8` (vtable index 57), `[1]` = `slot=0x218` (vtable index 67).
+static UNKNOWN_PIPELINE_CALLS: [std::sync::atomic::AtomicU32; 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// Returns `(slot_0x1c8_calls, slot_0x218_calls)` observed since startup.
+pub fn unknown_pipeline_calls() -> (u32, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        UNKNOWN_PIPELINE_CALLS[0].load(Relaxed),
+        UNKNOWN_PIPELINE_CALLS[1].load(Relaxed),
+    )
+}
+
+/// Device methods `0x1c8` (vtable slot 57) and `0x218` (vtable slot 67).
+///
+/// Empirical inspection of live 3D-world captures confirms:
+/// - Both take `(this, description, iid, out)` requesting `ID3D12PipelineState`.
+/// - `description[0]` points to one of our `ID3D12RootSignature` objects
+///   (verified via `root::blob_len_if_root`), followed by pairs of `(ptr, size)`
+///   for precompiled Xbox Series hardware register/state blobs and aligned raw
+///   AMD GFX10 ISA code blobs rather than DXIL containers (`CDXIL`).
+/// - `[INCERTEZA]` The exact binary layout of every hardware-register metadata
+///   sub-blob in `0x1c8` (graphics precompiled PSO) and `0x218` (compute
+///   precompiled PSO) is console-driver-private and not documented; therefore
+///   this stub MUST NOT fabricate or parse unverified register blobs.
+/// - Returning `E_NOTIMPL` with `*out = null` causes the title to fall back
+///   cleanly to standard DXIL-bearing pipeline creation (`create_graphics`,
+///   `create_compute`, `create_stream`), producing 0 null-pipeline drops in
+///   live 3D world telemetry.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    use std::sync::atomic::Ordering;
+    let calls = UNKNOWN_PIPELINE_CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
@@ -388,9 +407,16 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        #[cfg(windows)]
+        let root_sig_bytes = description
+            .as_ref()
+            .and_then(|w| crate::root::blob_len_if_root(w[0] as usize));
+        #[cfg(not(windows))]
+        let root_sig_bytes: Option<usize> = None;
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
+            ?root_sig_bytes,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
@@ -583,5 +609,33 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unknown_pipeline_recognises_root_signature_in_first_descriptor_word() {
+        let root_iid = crate::object::guid(
+            0xc54a6b66,
+            0x72df,
+            0x4ee8,
+            [0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14],
+        );
+        let payload = [0xAAu8; 64];
+        let mut root = std::ptr::null();
+        assert_eq!(
+            crate::root::create(
+                std::ptr::null(),
+                0,
+                payload.as_ptr(),
+                payload.len(),
+                &root_iid,
+                &mut root,
+            ),
+            S_OK
+        );
+        assert_eq!(crate::root::blob_len_if_root(root as usize), Some(64));
+        assert_eq!(crate::root::blob_len_if_root(0), None);
+        assert_eq!(crate::root::blob_len_if_root(device() as usize), None);
+        slot::<extern "system" fn(This) -> u32>(root, 0x10)(root);
     }
 }

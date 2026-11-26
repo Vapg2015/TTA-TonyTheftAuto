@@ -175,6 +175,50 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   documented architecture, live A/B metrics, and switches in
   `plans/documentacao/otimizacao-streaming-xmem.md`.
 
+### Phase 4 — GPU Time Optimization: Shader `WIDE` Fix, 64-Thread `CARD_COMPARE_WIDE`, Multi-Segment `VICTORY_INDIRECT_GATHER` & Pipeline Slots `0x1c8`/`0x218` (2026-11-26)
+
+- **Fixed `VICTORY_SHADER_OPT` bit 64 (`WIDE`) dead-component OOB reads (`victory-shader/src/emit/{bitcode/opt.rs, shader.rs, mod.rs}`):**
+  Added `wide_raw_load_trim()` and `Module::trim_wide_raw_loads()` running right after `drop_dead()`
+  (and passed `opt::WIDE` through `shader.rs::finish` into `Module::optimise()`), narrowing every
+  multi-dword raw `dx.op.rawBufferLoad.*` (`opcode 139`, `elementOffset = undef`) to its minimal
+  contiguous live DXIL mask (`1`, `3`, `7`, or `15`) and shifting the byte address by `+4*lo` plus
+  extract indices by `-lo` when leading dwords are dead. Fixes the Run 277 water-shader pattern
+  (`s_buffer_load_dwordx4` at byte 328 of a 340-byte view with dead dword 3 shrinks from `mask=15`
+  to `mask=7`, bytes `328..340 <= 340`). `DEFAULT` stays `63` until live RTX 4070 visual
+  confirmation with `VICTORY_SHADER_OPT=127` (`[INCERTEZA]`).
+- **64-thread-per-piece parallel `CARD_COMPARE_WIDE` & batched sync list (`victory-gpu/src/host.rs`,
+  `indirect.rs`, `lib.rs`):**
+  Introduced `CARD_COMPARE_WIDE` (`VICTORY_CARD_HASH_WIDE`, **on by default**, `0` legacy startup
+  fallback), dispatching 1 full 64-lane threadgroup per 64 KiB piece (coalesced 1 KiB burst loads,
+  64 iterations instead of 4,096 serial loads, non-commutative `groupshared uint4 acc[64]` parallel
+  tree reduction), and refactored the `sync` list in `card_before()` to batch all
+  `CopyBufferRegion` uploads → 1 combined `ResourceBarrier` → back-to-back hash dispatches across
+  all dirty shadows (targeting the `20.4 ms` send-and-hash + `6.1 ms` compare RTX 4070 overhead).
+- **Multi-segment `VICTORY_INDIRECT_GATHER` & `> 65,535` indirect compute telemetry
+  (`victory-gpu/src/{draw.rs, list.rs, indirect.rs, host.rs}`):**
+  Prevented dropped draws/dispatches (107–400/frame BVH builder drops) and read-only commands from
+  falsely calling `gather_close()`; added lazy multi-segment gather splitting
+  (`VICTORY_INDIRECT_GATHER_SPLIT`, **on by default** when `VICTORY_INDIRECT_GATHER=1`, `0` opt-out;
+  `should_cut_for_gather`, `MAX_GATHER_CUTS = 8`) via `list::maybe_cut_for_gather()` so bursts of
+  scattered post-dispatch indirect draws (`118–338`/frame rejected previously) batch into a fresh
+  segment's prelude with a `uav_barrier()`. Restored GPU-side telemetry in `budget` words 3–4 for
+  indirect compute records asking `> 65,535` X groups (`compute_dispatch_x_chunks`), preserving
+  exact D3D12 `65,535` bounds without illegal 2D reshaping (`[INCERTEZA]` on whether shader-side
+  `USER_GROUP_X_OFFSET` rebasing is needed pending live telemetry).
+- **Empirical analysis & safe instrumentation of device pipeline slots `0x1c8` and `0x218`
+  (`victory-gpu/src/{device.rs, root.rs}`):**
+  Confirmed via Round 3 3D-world captures and `root::blob_len_if_root()` that `description[0]` in
+  both slots is our `ID3D12RootSignature` COM object followed by precompiled Xbox Series hardware
+  state and raw GFX10 ISA blobs (not DXIL containers), and that returning `E_NOTIMPL` with
+  `*out = null` triggers the title's standard DXIL pipeline fallback with **0 null-pipeline drops**
+  in 3D world (exposed `device::unknown_pipeline_calls()`; undocumented hardware sub-blob fields
+  marked `[INCERTEZA]`).
+- **Added 11 Phase 4 tests (3 in `victory-shader`, 3 in `victory-gpu`, 5 in
+  `tests/phase4_gpu_opt.rs`, workspace total: 635 passed, 0 failed, 12 ignored)** and documented
+  architecture, metrics, and switches in
+  `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`. `[INCERTEZA: live RTX 4070 timing and
+  water visual verification pending user run.]`
+
 ### Newest (2026-11-25, night UTC)
 
 **Small buffers into the card's memory: about 18 ms of card time a frame gone, 5 ms of frame so far.**

@@ -269,6 +269,49 @@ fn gathers() -> bool {
     }
 }
 
+/// Maximum lazy multi-segment gather cuts per title command list recording
+/// ([`gather_split`]). Caps extra host command list replays when a list
+/// alternates frequently between storing dispatches and indirect draws.
+pub const MAX_GATHER_CUTS: usize = 8;
+
+/// Whether a command list that stopped gathering after a storing dispatch or
+/// draw lazily splits into a fresh host command list segment when a burst of
+/// scattered indirect draws follows (`VICTORY_INDIRECT_GATHER_SPLIT`, on by
+/// default whenever `VICTORY_INDIRECT_GATHER=1`; `0` disables segment splits).
+pub(crate) fn gather_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_GATHER_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// Pure policy deciding whether a title command list whose current host
+/// segment has closed indirect gathering should lazily cut into a fresh host
+/// segment so subsequent scattered indirect draws batch into the new segment's
+/// prelude instead of running per-draw inline clamp passes.
+#[allow(clippy::too_many_arguments)]
+pub fn should_cut_for_gather(
+    split_enabled: bool,
+    queue_cuts: bool,
+    gather_closed: bool,
+    windowed: bool,
+    window_hit: bool,
+    window_walks: bool,
+    closed_misses: u32,
+    earlier_parts: usize,
+) -> bool {
+    split_enabled
+        && queue_cuts
+        && gather_closed
+        && windowed
+        && !window_hit
+        && !window_walks
+        && closed_misses >= 1
+        && earlier_parts < MAX_GATHER_CUTS
+}
+
+/// Lazy gather-reopen segment cuts since the last diagnostics line.
+#[cfg(feature = "diagnostics")]
+pub(crate) static GATHER_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The records of a window opened at a remembered step ([`jump_windows`]):
 /// what the record after a lone one opens.
 const WINDOW_JUMP: u32 = 16;
@@ -308,11 +351,12 @@ pub(crate) static WINDOW_WHY: [std::sync::atomic::AtomicU64; 14] = [const { std:
 pub(crate) fn window_line(frames: f64) {
     let n: Vec<f64> = WINDOW_WHY.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
     let g: Vec<f64> = crate::indirect::GATHER_NONE.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    let cuts = GATHER_CUTS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0);
     tracing::info!(
         "indirect commands per frame by their clamp: {:.0} read from a window (no pass of ours); a pass of ours for {:.0}: {:.0} dispatches, {:.0} of more than one record, {:.0} with a count \
          buffer, {:.0} whose shaders can store to buffers, {:.0} first on their list, {:.0} with no window on their argument buffer, {:.0} off the window's walk, {:.0} past the window's end; \
          {:.0} records clamped by those passes; {:.0} of the passes opened a window at a remembered step (VICTORY_WINDOW_JUMP=1), {:.0} of those windows were read by no draw; \
-         {:.0} read a record gathered for their list's prelude (VICTORY_INDIRECT_GATHER=1), {:.0} asked for one and got none          (no fit for the clamp {:.0}, the list had stopped gathering {:.0}, too many buffers {:.0}, the set full {:.0}, no buffer {:.0})",
+         {:.0} read a record gathered for their list's prelude (VICTORY_INDIRECT_GATHER=1, {:.1} gather cuts/frame), {:.0} asked for one and got none          (no fit for the clamp {:.0}, the list had stopped gathering {:.0}, too many buffers {:.0}, the set full {:.0}, no buffer {:.0})",
         n[0],
         n[1..9].iter().sum::<f64>(),
         n[1],
@@ -327,6 +371,7 @@ pub(crate) fn window_line(frames: f64) {
         n[10],
         n[11],
         n[12],
+        cuts,
         n[13],
         g[0],
         g[1],
@@ -377,6 +422,9 @@ pub(crate) struct State {
     /// whether a draw has read from it since.
     window_jumped: bool,
     window_read: bool,
+    /// Consecutive scattered indirect draws on the current host list that
+    /// missed gather solely because `gather.closed` was already set.
+    gather_closed_misses: u32,
     /// Diagnostics: the argument buffer and the offset of the indirect
     /// command before this one on the list.
     #[cfg(feature = "diagnostics")]
@@ -909,6 +957,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.window = None;
+        self.gather_closed_misses = 0;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2267,20 +2317,17 @@ impl State {
         });
     }
 
-    /// Whether the shaders of the pipeline bound now can store to buffers
-    /// (or the pipeline is not known): a draw with them may write the
-    /// arguments of draws after it, which ends a list's gathering
-    /// (`crate::indirect::gather`). The same test keeps such a draw out of
-    /// a window ([`windows`]).
+    /// Whether the shaders of the bound host pipeline can store to buffers: a
+    /// draw with them may write the arguments of draws after it, which ends a
+    /// list's gathering (`crate::indirect::gather`). A dropped draw with no
+    /// host pipeline never runs on the GPU and therefore cannot write memory.
     fn may_store(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|p| p.stages.iter().any(|stage| stage.translated().stores))
     }
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
-        // It may write the arguments a window holds clamped.
-        self.window = None;
-        list.gather_close();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2328,6 +2375,13 @@ impl State {
                 crate::pipeline::builder_off("one of its dispatches could not be bound");
             }
             return;
+        }
+        // Only a dispatch that actually runs and can store to buffers may
+        // overwrite indirect arguments.
+        if p.stages.iter().any(|stage| stage.translated().stores) {
+            self.window = None;
+            list.gather_close();
+            self.gather_closed_misses = 0;
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -2593,6 +2647,7 @@ impl State {
         self.window = None;
         if self.may_store() {
             list.gather_close();
+            self.gather_closed_misses = 0;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -2987,6 +3042,7 @@ impl State {
         self.window = None;
         if self.may_store() {
             list.gather_close();
+            self.gather_closed_misses = 0;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -3095,6 +3151,7 @@ impl State {
         self.window = None;
         if self.may_store() {
             list.gather_close();
+            self.gather_closed_misses = 0;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -3124,6 +3181,87 @@ impl State {
 }
 
 impl State {
+    /// Checks whether the upcoming indirect command should lazily cut the
+    /// title list into a fresh host command list segment so it (and any
+    /// subsequent scattered draws) can gather into the new segment's prelude
+    /// ([`should_cut_for_gather`]).
+    pub(crate) fn wants_gather_cut(
+        &self,
+        list: &HostList,
+        (kind, stride, max): (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+        earlier_parts: usize,
+    ) -> bool {
+        const DRAW: u32 = 0;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
+        if !gathers()
+            || !gather_split()
+            || !crate::queue::cuts()
+            || !windows()
+            || kind == DISPATCH
+            || max != 1
+            || count.is_some()
+            || !list.gather_closed()
+            || self.gather_closed_misses == 0
+            || earlier_parts >= MAX_GATHER_CUTS
+        {
+            return false;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        let matches_kind = match kind {
+            DRAW | INDEXED => !p.compute && !p.mesh && self.topology != RECTANGLES,
+            MESH => p.mesh && mesh_test() != 1 && mesh_kept(self.pipeline),
+            _ => false,
+        };
+        if !matches_kind || p.stages.iter().any(|stage| stage.translated().stores) {
+            return false;
+        }
+        let Some(args) = crate::shadow::find_any(arguments, u64::from(stride)) else {
+            return false;
+        };
+        let offset = args.offset(arguments);
+        // SAFETY: live D3D12 buffer resource.
+        let src_gpu = unsafe { args.buffer.GetGPUVirtualAddress() };
+        if crate::indirect::gatherable(src_gpu, offset, (kind, stride)).is_none() {
+            return false;
+        }
+        let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
+        let window_hit = self
+            .window
+            .as_ref()
+            .filter(|w| same(w) && offset >= w.base)
+            .is_some_and(|w| {
+                (offset - w.base).is_multiple_of(u64::from(w.step))
+                    && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
+            });
+        let window_walks = self.window.as_ref().is_some_and(|w| {
+            if !same(w) {
+                return false;
+            }
+            let last = w.base + u64::from(w.records - 1) * u64::from(w.step);
+            let step = offset.saturating_sub(last);
+            step >= u64::from(stride)
+                && step <= 256
+                && step.is_multiple_of(4)
+                && (w.records == 1 || step == u64::from(w.step))
+        });
+        should_cut_for_gather(
+            true,
+            true,
+            true,
+            true,
+            window_hit,
+            window_walks,
+            self.gather_closed_misses,
+            earlier_parts,
+        )
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -3228,21 +3366,23 @@ impl State {
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
+        let can_store = p.stages.iter().any(|stage| stage.translated().stores);
         let windowed = windows()
             && kind != DISPATCH
             && max == 1
             && count.is_none()
-            && !p.stages.iter().any(|stage| stage.translated().stores);
+            && !can_store;
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
         let first_on_list = list.first_use(WINDOW_USE);
         if !windowed || first_on_list {
             self.window = None;
         }
-        if !windowed {
-            // A dispatch, or shaders that store to buffers: arguments may
-            // be written from here on.
+        if can_store {
+            // Shaders that store to buffers (including storing compute
+            // dispatches): arguments may be written from here on.
             list.gather_close();
+            self.gather_closed_misses = 0;
         }
         // Diagnostics: why this command gets a pass of ours, if it does.
         #[cfg(feature = "diagnostics")]
@@ -3279,8 +3419,16 @@ impl State {
             let slot = crate::indirect::gather(list, (&args.buffer, args.id()), offset, (kind, stride));
             #[cfg(feature = "diagnostics")]
             WINDOW_WHY[if slot.is_some() { 12 } else { 13 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if slot.is_some() {
+                self.gather_closed_misses = 0;
+            } else if list.gather_closed() {
+                self.gather_closed_misses = self.gather_closed_misses.saturating_add(1);
+            }
             slot
         } else {
+            if hit.is_some() {
+                self.gather_closed_misses = 0;
+            }
             None
         };
         let (bounded, at) = match (hit, gathered) {
