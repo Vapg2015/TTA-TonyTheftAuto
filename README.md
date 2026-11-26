@@ -132,6 +132,38 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   ignored)** and documented live metrics + architecture in
   `plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
 
+### Phase 3 — Streaming Stutter Elimination (`xmem::map_alias`, Persistent Section Views & Texture Budget Smoothing) (2026-11-26)
+
+- **O(1) shared-page alias tracking (`xmem.rs`, `inplace.rs`, `watch.rs`, `backreads.rs`):**
+  Replaced `Vec<usize>` with `HashSet<usize>` in `xmem::Physical::shown` and `inplace::Views::pages`
+  (turning O(54,855) `Vec::retain` scans on shared blank-page unmaps into O(1) removals) and
+  introduced `inplace::pages_of_bounded(page, max)` plus length-first checks in `write_own` to avoid
+  cloning tens of thousands of addresses before checking `MANY_VIEWS`.
+- **Persistent per-section DirectStorage views & commit bitmap (`xmem.rs`):**
+  Added lazy persistent whole-section views (`Section::persistent`, opt-out via
+  `VICTORY_XMEM_PERSISTENT_VIEW=0`) and a per-64 KiB atomic `committed` bitmap for `write_physical`
+  and `page_window`, eliminating thousands of per-read `MapViewOfFile`/`UnmapViewOfFile` 20-core TLB
+  shootdowns per streaming frame and redundant `VirtualAlloc(MEM_COMMIT)` syscalls (empirically
+  verified on Windows 11 for `SEC_RESERVE` cross-view `MEM_COMMIT` + `VirtualProtect` coherence).
+- **Batched `CopyPageMappingsBatchX` with `MEM_COALESCE_PLACEHOLDERS` (`resource.rs`, `queue.rs`,
+  `d3d12x.rs`, `xmem.rs`):**
+  Introduced `AliasOp` (`Map`, `Repeat`, `Unmap`) and `xmem::map_alias_batch`, processing up to 512
+  pages per `PHYSICAL` + `MAPPING.write()` lock window, skipping no-ops, merging contiguous
+  destination unmaps (eliminating O(K²) partial-view re-map churn and duplicate remap notifications),
+  skipping redundant `VirtualFree` on exact 64 KiB recycled placeholders, and fixing placeholder
+  merging via `MEM_COALESCE_PLACEHOLDERS` (`0x0000_0001`). Added opt-in
+  `VICTORY_REMAP_COALESCE=1|alt` coalescing strictly contiguous physical runs with automatic
+  page-by-page fallback.
+- **Cumulative per-frame texture upload budget & gameplay smoothing (`draw.rs`, `lib.rs`):**
+  Tracked cumulative per-frame `heap_textures` microseconds (`SPENT_US`) across non-early/non-bake
+  passes and added opt-in `VICTORY_TEXTURE_SMOOTH_MS=<ms>` (`texture_stage_budget`) to cap 3D
+  gameplay upload bursts (`recent_draws >= 256`) without slowing loading screens (`< 256` draws).
+- **Added 6 Phase 3 tests (4 unit tests across `victory-hle` / `victory-gpu` + 2 integration tests
+  in `tests/phase3_streaming_and_xmem.rs`, workspace total: 624 passed, 0 failed, 12 ignored)** and
+  documented architecture and switches in `plans/documentacao/otimizacao-streaming-xmem.md`.
+  `[INCERTEZA: live gameplay A/B verification of RemapMs/DiskMs/TexMs reductions and face rendering
+  under VICTORY_REMAP_COALESCE=alt + VICTORY_TEXTURE_SMOOTH_MS=24 is pending user run.]`
+
 ### Newest (2026-11-25, night UTC)
 
 **Small buffers into the card's memory: about 18 ms of card time a frame gone, 5 ms of frame so far.**

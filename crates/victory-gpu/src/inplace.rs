@@ -35,7 +35,7 @@
 //!   `VirtualProtect` fail with error 87), nor unmap a view in it. Pages
 //!   outside the opened part are free to change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,8 +270,10 @@ struct Views {
     /// By section and byte offset of a 64 KiB page: the address of that
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
-    /// (`crate::watch` guards them all).
-    pages: BTreeMap<(usize, u64), Vec<usize>>,
+    /// (`crate::watch` guards them all). Stored as a `HashSet` so unmapping
+    /// one view of a blank/shared page mapped tens of thousands of times is
+    /// O(1) instead of an O(N) `Vec::retain` scan.
+    pages: BTreeMap<(usize, u64), HashSet<usize>>,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
 }
@@ -308,7 +310,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
         let mut v = views();
         v.views.insert(at, (len, section, offset));
         for k in 0..len.div_ceil(K64) {
-            v.pages.entry((section, offset + (k * K64) as u64)).or_default().push(at + k * K64);
+            v.pages.entry((section, offset + (k * K64) as u64)).or_default().insert(at + k * K64);
         }
     }
     // This view is writable from now on: a guard over the same bytes at
@@ -336,7 +338,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
                 let page = base + k * K64;
-                pages.retain(|&shown| shown != page);
+                pages.remove(&page);
                 if pages.is_empty() {
                     v.pages.remove(&key);
                 }
@@ -364,17 +366,26 @@ pub(crate) fn views_between(start: usize, end: usize) -> Vec<(usize, usize)> {
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
-/// shows it, `page`'s own address included; empty if `page` is not a view.
-pub(crate) fn pages_of(page: usize) -> Vec<usize> {
+/// shows it, `page`'s own address included, if at most `max` views show it.
+/// Returns `None` when more than `max` views show the page (avoiding cloning
+/// tens of thousands of entries for shared blank pages), and `Some(Vec::new())`
+/// when `page` is not a view.
+pub(crate) fn pages_of_bounded(page: usize, max: usize) -> Option<Vec<usize>> {
     let v = views();
     let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let within = page.wrapping_sub(base);
     if within >= bytes || !within.is_multiple_of(K64) {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+    let Some(shown) = v.pages.get(&(section, offset + within as u64)) else {
+        return Some(Vec::new());
+    };
+    if shown.len() > max {
+        return None;
+    }
+    Some(shown.iter().copied().collect())
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
@@ -491,10 +502,11 @@ pub(crate) fn write_own(at: usize, bytes: &[u8]) -> Option<Vec<usize>> {
             return None;
         }
         let offset = offset + (at - base) as u64;
-        let shown = v.pages.get(&(section, offset - offset % K64 as u64))?.clone();
-        if shown.len() > crate::watch::MANY_VIEWS {
+        let shown_set = v.pages.get(&(section, offset - offset % K64 as u64))?;
+        if shown_set.len() > crate::watch::MANY_VIEWS {
             return None;
         }
+        let shown: Vec<usize> = shown_set.iter().copied().collect();
         let section_bytes = v.sections.iter().find(|s| s.0 == section)?.1;
         (section, offset, shown, section_bytes)
     };
@@ -1427,5 +1439,24 @@ mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn pages_of_bounded_respects_limit_and_removes_shared_views_in_o1() {
+        let base = 0x9_4000_0000usize;
+        let section = 0xdead_beefusize;
+        let count = 80usize;
+        for i in 0..count {
+            title_memory_view(base + i * K64, K64, section, 0);
+        }
+        // Exceeds limit 64: returns `None` without cloning the full view set.
+        assert_eq!(pages_of_bounded(base, 64), None);
+        // Remove 78 views in O(1) each, leaving 2 views.
+        views_gone(base + 2 * K64, (count - 2) * K64);
+        let mut remaining = pages_of_bounded(base, 64).expect("under limit after unmap");
+        remaining.sort_unstable();
+        assert_eq!(remaining, vec![base, base + K64]);
+        views_gone(base, 2 * K64);
+        assert_eq!(pages_of_bounded(base, 64), Some(Vec::new()));
     }
 }

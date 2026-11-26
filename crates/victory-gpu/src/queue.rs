@@ -1484,9 +1484,11 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     _flags: u32,
 ) -> HRESULT {
-    let Some(map) = crate::resource::page_mapper() else {
+    let batch_map = crate::resource::page_mapper_batch();
+    let single_map = crate::resource::page_mapper();
+    if batch_map.is_none() && single_map.is_none() {
         return E_INVALIDARG;
-    };
+    }
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
@@ -1495,25 +1497,76 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
-    for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
-            continue;
+    if let Some(map_batch) = batch_map {
+        let mut ops: Vec<crate::resource::AliasOp> = Vec::new();
+        for b in batches.into_iter().flatten() {
+            if b.ranges.is_null() {
+                continue;
+            }
+            // SAFETY: each batch holds `count` ranges.
+            let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+            let mut at = b.destination;
+            for r in ranges {
+                let len = u64::from(r.count) * PAGE;
+                let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+                let source = pool + u64::from(r.start) * PAGE;
+                match r.kind {
+                    0 if inside(r.count) => {
+                        if r.count > 0 {
+                            ops.push(crate::resource::AliasOp::Map {
+                                to: at,
+                                from: source,
+                                pages: r.count,
+                            });
+                        }
+                    }
+                    1 if inside(1) => {
+                        if r.count > 0 {
+                            ops.push(crate::resource::AliasOp::Repeat {
+                                to: at,
+                                from: source,
+                                pages: r.count,
+                            });
+                        }
+                    }
+                    2 => {
+                        if r.count > 0 {
+                            ops.push(crate::resource::AliasOp::Unmap {
+                                to: at,
+                                pages: r.count,
+                            });
+                        }
+                    }
+                    3 => {}
+                    _ => ok = false,
+                }
+                at += len;
+            }
         }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let mut at = b.destination;
-        for r in ranges {
-            let len = u64::from(r.count) * PAGE;
-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
-            };
-            at += len;
+        if !ops.is_empty() {
+            ok &= map_batch(&ops);
+        }
+    } else if let Some(map) = single_map {
+        for b in batches.into_iter().flatten() {
+            if b.ranges.is_null() {
+                continue;
+            }
+            // SAFETY: each batch holds `count` ranges.
+            let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+            let mut at = b.destination;
+            for r in ranges {
+                let len = u64::from(r.count) * PAGE;
+                let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+                let source = pool + u64::from(r.start) * PAGE;
+                ok &= match r.kind {
+                    0 if inside(r.count) => map(at, source, len),
+                    1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
+                    2 => map(at, 0, len),
+                    3 => true,
+                    _ => false,
+                };
+                at += len;
+            }
         }
     }
     if !ok {

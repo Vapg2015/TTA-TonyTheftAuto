@@ -87,6 +87,8 @@ pub use backreads::{
     BackObservation, BackPolicy, PageTransition, SelectiveDecision, SelectivePageMap,
 };
 #[cfg(windows)]
+pub use draw::texture_stage_budget;
+#[cfg(windows)]
 pub use host::{can_bury, on_failure, vram_idle_ms};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};

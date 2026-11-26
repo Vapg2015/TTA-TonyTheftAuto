@@ -1263,11 +1263,11 @@ pub(crate) fn stored(id: u64, copy: (u64, u64), at: usize, n: usize, own: bool, 
     let from = (at - base) & !(KERNEL_PAGE - 1);
     let to = (at - base + n).min(PAGE).next_multiple_of(KERNEL_PAGE);
     let frame = crate::frame::current();
-    let mut shown = crate::inplace::pages_of(base);
-    let many = shown.len() > crate::watch::MANY_VIEWS;
-    if shown.is_empty() || many {
-        shown = vec![base];
-    }
+    let (many, shown) = match crate::inplace::pages_of_bounded(base, crate::watch::MANY_VIEWS) {
+        Some(shown) if !shown.is_empty() => (false, shown),
+        Some(_) => (false, vec![base]),
+        None => (true, vec![base]),
+    };
     let (clean, stamp) =
         if own { (crate::watch::clean(page), crate::watch::stamp(page)) } else { (false, 0) };
     let want_trim = observing_selective || (looking() && sampled(page, frame));

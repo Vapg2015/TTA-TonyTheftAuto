@@ -935,14 +935,41 @@ pub fn use_allocator(alloc: AllocRoutine, free: FreeRoutine) {
 pub type PageMapper = fn(u64, u64, u64) -> bool;
 static PAGE_MAPPER: std::sync::OnceLock<PageMapper> = std::sync::OnceLock::new();
 
+/// One range operation from `CopyPageMappingsBatchX` forwarded to the runtime's
+/// batched page mapper ([`use_page_mapper_batch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasOp {
+    /// Maps `pages` consecutive 64 KiB pages starting at `from` onto `to`.
+    Map { to: u64, from: u64, pages: u32 },
+    /// Maps the single 64 KiB page at `from` repeatedly onto `pages` pages at `to`.
+    Repeat { to: u64, from: u64, pages: u32 },
+    /// Unmaps `pages` 64 KiB pages starting at `to`.
+    Unmap { to: u64, pages: u32 },
+}
+
+/// Batched physical-page alias mapper (`CopyPageMappingsBatchX`), executing all
+/// operations under shared page-table / remapping locks and coalescing adjacent
+/// placeholders/views safely.
+pub type PageMapperBatch = fn(&[AliasOp]) -> bool;
+static PAGE_MAPPER_BATCH: std::sync::OnceLock<PageMapperBatch> = std::sync::OnceLock::new();
+
 /// The runtime's page mapper, for the queues' page-mapping copies (memory
 /// is the runtime's, as on the console).
 pub fn use_page_mapper(mapper: PageMapper) {
     let _ = PAGE_MAPPER.set(mapper);
 }
 
+/// Registers the runtime's batched page mapper for `CopyPageMappingsBatchX`.
+pub fn use_page_mapper_batch(mapper: PageMapperBatch) {
+    let _ = PAGE_MAPPER_BATCH.set(mapper);
+}
+
 pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
+}
+
+pub(crate) fn page_mapper_batch() -> Option<PageMapperBatch> {
+    PAGE_MAPPER_BATCH.get().copied()
 }
 
 /// Allocation attributes for resource memory: allocator id, page size

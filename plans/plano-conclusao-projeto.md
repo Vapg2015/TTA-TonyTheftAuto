@@ -135,20 +135,19 @@ flowchart TD
 
 ---
 
-### FASE 3: Eliminação dos Stutters de Streaming (~490 ms) em `xmem::map_alias`
-**Objetivo:** Reduzir os picos de ~246 a 574 ms gastos em `CopyPageMappingsBatchX` (`xmem::map_alias`) quando a câmera se move e o título faz streaming de texturas.
+### FASE 3: Eliminação dos Stutters de Streaming (~420–490 ms) em `xmem::map_alias` — [CONCLUÍDA EM CÓDIGO E TESTES; VALIDAÇÃO A/B AO VIVO PENDENTE `[INCERTEZA]`]
+**Objetivo:** Reduzir os picos de ~198–243 ms (pico > 2.000 ms) gastos em `CopyPageMappingsBatchX` (`xmem::map_alias`), eliminar a contenção de TLB nas leituras DirectStorage e suavizar picos de 185–229 ms no upload de texturas em mundo 3D.
 
-1. **Investigação e Correção do Mapeamento em Lote de Páginas Físicas (`crates/victory-hle/src/modules/xmem.rs` e `crates/victory-gpu/src/watch.rs`):**
-   - Analisar por que o agrupamento anterior de páginas contíguas do pool em uma única view (`1.8 a 4.2 páginas por view`, que reduziu o tempo de remap de 140 ms para 79 ms) causou corrupção nas texturas de rostos.
-   - Hipóteses a verificar no código:
-     - Desalinhamento quando um `UnmapViewOfFile2` subsequente tenta desmapear apenas *uma* página de 64 KiB que fazia parte de uma view agrupada maior (no Windows, `UnmapViewOfFile2` desmapeia a view inteira criada por `MapViewOfFile3`, o que removeria as páginas vizinhas ainda em uso!).
-     - Se essa for a causa confirmada no código, a solução exata é: ao desmapear ou remapear uma sub-página de uma view coalescida, dividir/remapar as páginas remanescentes da view, **ou** usar placeholders e paralelizar/otimizar o rastreamento de guards sem perder páginas adjacentes.
-2. **Otimização do Orçamento de Upload de Texturas (`crates/victory-gpu/src/texture.rs`):**
-   - Avaliar o orçamento de tempo por frame do passo de texturas (atualmente 250 ms, que domina frames longos de streaming em mundo aberto) para distribuir uploads não urgentes em múltiplos frames sem estourar a latência de frame.
-3. **Entregáveis da Fase 3:**
-   - Código em `crates/victory-hle/src/modules/xmem.rs` e `crates/victory-gpu/src/{watch.rs, texture.rs}`.
-   - Testes reproduzindo mapeamento, coalescência e desmapeamento parcial de páginas em `/tests/`.
-   - Documentação em `/plans/documentacao/otimizacao-streaming-xmem.md`.
+1. **Rastreamento $O(1)$ de Aliases, Views Persistentes e Mapeamento em Lote com `MEM_COALESCE_PLACEHOLDERS` (`crates/victory-hle/src/modules/{xmem.rs, d3d12x.rs}` e `crates/victory-gpu/src/{inplace.rs, watch.rs, backreads.rs, resource.rs, queue.rs}`) — [CONCLUÍDO]:**
+   - Migrados `xmem::Physical::shown` e `inplace::Views::pages` de `Vec<usize>` para `HashSet<usize>` ($O(54.855) \to O(1)$ na remoção de páginas compartilhadas) e adicionado `inplace::pages_of_bounded()` + checagem de tamanho antes de clonar em `write_own`.
+   - Implementadas views persistentes por seção `SEC_RESERVE` (`Section::persistent`, opt-out `VICTORY_XMEM_PERSISTENT_VIEW=0`) e bitmap atômico `committed` para `write_physical` / `page_window` (verificada coerência `MEM_COMMIT` + `VirtualProtect` cross-view no Windows 11).
+   - Implementado `xmem::map_alias_batch` conectado a `queue::copy_page_mappings` (`AliasOp::{Map, Repeat, Unmap}`): chunks de 512 páginas por lock, pulo de *no-ops*, unmap fundido por span contínuo (evitando $O(K^2)$), `prepare_placeholder` com `MEM_COALESCE_PLACEHOLDERS` (`0x0000_0001`) e coalescência estrita por continuidade física atrás de `VICTORY_REMAP_COALESCE=1|alt` com fallback automático página a página.
+2. **Orçamento Cumulativo e Suavização de Upload de Texturas (`crates/victory-gpu/src/{draw.rs, lib.rs}`) — [CONCLUÍDO]:**
+   - Adicionado acumulador de tempo por frame `SPENT_US` em `heap_textures` e suavização opt-in `VICTORY_TEXTURE_SMOOTH_MS=<ms>` (`texture_stage_budget`), preservando velocidade total em telas de loading (`< 256` draws) e limitando picos no gameplay 3D (`>= 256` draws).
+3. **Entregáveis da Fase 3 — [CONCLUÍDOS EM CÓDIGO/TESTES]:**
+   - Código em `crates/victory-hle/src/modules/{xmem.rs, d3d12x.rs}` e `crates/victory-gpu/src/{inplace.rs, watch.rs, backreads.rs, resource.rs, queue.rs, draw.rs, lib.rs}`.
+   - 4 testes unitários (`xmem`, `inplace`, `draw`) + 2 testes de integração em `tests/phase3_streaming_and_xmem.rs` (**624 passed, 0 failed, 12 ignored**).
+   - Documentação em `plans/documentacao/otimizacao-streaming-xmem.md`. `[INCERTEZA: confirmação ao vivo de ausência de corrupção em rostos com VICTORY_REMAP_COALESCE=alt e medição real da queda de RemapMs/DiskMs/TexMs pendente de sessão de teste.]`
 
 ---
 

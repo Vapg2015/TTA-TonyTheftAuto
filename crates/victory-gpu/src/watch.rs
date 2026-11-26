@@ -978,11 +978,13 @@ fn protect(g: &mut Guards, from: usize, to: usize, now: u64, keep: u64) {
         let first = (base / BLOCK).max(from);
         let last = (base.saturating_add(bytes).div_ceil(BLOCK)).min(to);
         for block in first..last {
-            let shown = crate::inplace::pages_of(block * BLOCK);
             // One view (nothing else to guard), or the page the title shows
             // wherever it has nothing (thousands of views): each view of
             // that one is guarded by itself.
-            if shown.len() < 2 || shown.len() > MANY_VIEWS {
+            let Some(shown) = crate::inplace::pages_of_bounded(block * BLOCK, MANY_VIEWS) else {
+                continue;
+            };
+            if shown.len() < 2 {
                 continue;
             }
             #[cfg(feature = "diagnostics")]
@@ -1123,7 +1125,10 @@ fn open_with_dirty(g: &mut Guards, start: usize, end: usize, record_dirty: bool)
     let aliased: Vec<usize> = g.aliased.range(start / BLOCK..end.div_ceil(BLOCK)).copied().collect();
     for block in aliased {
         g.aliased.remove(&block);
-        for alias in crate::inplace::pages_of(block * BLOCK) {
+        let Some(shown) = crate::inplace::pages_of_bounded(block * BLOCK, MANY_VIEWS) else {
+            continue;
+        };
+        for alias in shown {
             if alias / BLOCK != block && open_here(g, alias, alias.saturating_add(BLOCK), record_dirty) {
                 #[cfg(feature = "diagnostics")]
                 ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

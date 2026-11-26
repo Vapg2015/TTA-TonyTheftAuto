@@ -489,6 +489,42 @@ fn mesh_kept(pipeline: usize) -> bool {
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
 }
 
+/// Computes the `(time_ms, bytes_limit)` budget for one `heap_textures` pass.
+///
+/// - When `smooth_ms` (`VICTORY_TEXTURE_SMOOTH_MS`) is configured and the
+///   previous frame had active 3D gameplay draws (`recent_draws >= 256`),
+///   caps per-frame texture upload time to `smooth_ms` (without 3× catchup
+///   multiplication) so camera-movement streaming drains smoothly across frames
+///   instead of causing 185–250 ms recording-thread spikes.
+/// - During loading screens (`recent_draws < 256`) or when `smooth_ms` is
+///   unset, preserves the full `base_ms` / `base_mb` budget (and 3× catchup
+///   when `catchup && due_len >= 1024`).
+pub fn texture_stage_budget(
+    base_ms: u64,
+    base_mb: u64,
+    due_len: usize,
+    catchup: bool,
+    smooth_ms: Option<u64>,
+    recent_draws: u64,
+) -> (u64, u64) {
+    if let Some(smooth) = smooth_ms
+        && recent_draws >= 256
+    {
+        return (
+            smooth.clamp(1, base_ms.max(1)),
+            base_mb.saturating_mul(1 << 20),
+        );
+    }
+    if catchup && due_len >= 1024 {
+        (
+            base_ms.saturating_mul(3),
+            base_mb.saturating_mul(3).saturating_mul(1 << 20),
+        )
+    } else {
+        (base_ms, base_mb.saturating_mul(1 << 20))
+    }
+}
+
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -1856,14 +1892,21 @@ impl State {
         // `VICTORY_TEXTURE_STAGE_MB` raises it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let per_frame: u64 = *PER_FRAME_MB.get_or_init(|| {
+        let base_mb: u64 = *PER_FRAME_MB.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(192)
-        }) << 20;
+        });
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
+        static SPENT_US: AtomicU64 = AtomicU64::new(0);
+        static DRAWN_PREV_MARK: AtomicU64 = AtomicU64::new(0);
+        static RECENT_DRAWS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
+            SPENT_US.store(0, Ordering::Relaxed);
+            let now_drawn = DRAWN.load(Ordering::Relaxed);
+            let prev = DRAWN_PREV_MARK.swap(now_drawn, Ordering::Relaxed);
+            RECENT_DRAWS.store(now_drawn.saturating_sub(prev), Ordering::Relaxed);
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -1934,27 +1977,52 @@ impl State {
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
+        let base_ms = *SPAN_MS.get_or_init(|| {
             std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        });
+        static SMOOTH_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let smooth_ms = *SMOOTH_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_SMOOTH_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+        });
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && due.len() >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (frame_ms, per_frame) = texture_stage_budget(
+            base_ms,
+            base_mb,
+            due.len(),
+            catchup,
+            smooth_ms,
+            RECENT_DRAWS.load(Ordering::Relaxed),
+        );
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
-        // (Not `most`: that is the longest wait between looks, used below.)
-        let (span, bytes_at_most) = match PASS_BUDGET.get() {
-            Some((ms, bytes)) => {
-                (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
-            }
-            None => (span, per_frame),
+        // Normal passes share the cumulative per-frame `SPENT_US` time cap so
+        // multiple command lists in one frame cannot stack separate 250 ms spans.
+        let (span_us, bytes_at_most, track_frame_time) = match PASS_BUDGET.get() {
+            Some((ms, bytes)) => (
+                ms.saturating_mul(1000),
+                SPENT.load(Ordering::Relaxed).saturating_add(bytes),
+                false,
+            ),
+            None => (frame_ms.saturating_mul(1000), per_frame, true),
+        };
+        let already_us = if track_frame_time {
+            SPENT_US.load(Ordering::Relaxed)
+        } else {
+            0
         };
         let began = std::time::Instant::now();
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            let elapsed_us = began.elapsed().as_micros() as u64;
+            if SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                || already_us.saturating_add(elapsed_us) >= span_us
+            {
                 break;
             }
             // A placed texture whose memory is not mapped (not streamed in
@@ -2157,6 +2225,9 @@ impl State {
                 }
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        if track_frame_time {
+            SPENT_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 
@@ -3763,5 +3834,24 @@ mod tests {
         assert_eq!(jump_window(remembered, (7, 0, 12), 1 << 20), None);
         assert_eq!(jump_window(remembered, (7, 10, 16), 1 << 20), None);
         assert_eq!(jump_window(None, (7, 10, 12), 1 << 20), None);
+    }
+
+    #[test]
+    fn texture_stage_budget_smooths_gameplay_without_slowing_loading_screens() {
+        // Unset smoothing preserves exact legacy behavior (1x normal, 3x backlog catchup).
+        assert_eq!(texture_stage_budget(250, 128, 100, true, None, 4_000), (250, 128 << 20));
+        assert_eq!(texture_stage_budget(250, 128, 2_000, true, None, 4_000), (750, 384 << 20));
+        assert_eq!(texture_stage_budget(250, 128, 2_000, false, None, 4_000), (250, 128 << 20));
+
+        // Loading screens (< 256 draws) keep full speed and 3x catchup even with smoothing enabled.
+        assert_eq!(texture_stage_budget(250, 128, 2_000, true, Some(24), 12), (750, 384 << 20));
+        assert_eq!(texture_stage_budget(250, 128, 500, true, Some(24), 255), (250, 128 << 20));
+
+        // Active 3D gameplay (>= 256 draws) caps per-frame upload time to `smooth_ms` and disables 3x burst.
+        assert_eq!(texture_stage_budget(250, 128, 2_000, true, Some(24), 256), (24, 128 << 20));
+        assert_eq!(texture_stage_budget(250, 128, 5_000, true, Some(24), 5_000), (24, 128 << 20));
+        // Smoothing is clamped into [1, base_ms].
+        assert_eq!(texture_stage_budget(250, 128, 100, true, Some(0), 1_000), (1, 128 << 20));
+        assert_eq!(texture_stage_budget(250, 128, 100, true, Some(999), 1_000), (250, 128 << 20));
     }
 }
