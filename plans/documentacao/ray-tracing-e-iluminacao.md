@@ -48,14 +48,17 @@ Na arquitetura de ray tracing descrita em [`docs/fork-ray-tracing.md`](../../doc
   - Adicionado buffer upload `HostHeap::view_addresses` (`SLOT_STRIDES_COUNT * 8` bytes, atualizado em tempo real dentro de `HostHeap::note_buffer` a cada criação/cópia de descritor), mantido como root SRV em `pipeline/host.rs` e vinculado via `draw.rs::heap_view_addresses()`.
 - **Resultado verificado offline na RTX 4070 (`wave32` + `dxil.dll`):** **5 de 5** programas de shadow-mask ray traversal emitidos, **5 validados** pelo `dxil.dll` e **5 pipelines D3D12 criados** na RTX 4070 (elevando traversal `image_bvh*` de 59/64 para **64/64 = 100%**).
 
-### 2.3. Pré-Mapeamento Limitado de Extensões de Alocação Raw (`crates/victory-gpu/src/{memory.rs, shadow.rs, draw.rs, lib.rs}` e `crates/victory-hle/src/modules/xmem.rs`)
+### 2.3. Pré-Mapeamento Limitado de Extensões Raw e Proteção de Commit Windows (`crates/victory-gpu/src/{memory.rs, shadow.rs, draw.rs, lib.rs}` e `crates/victory-hle/src/modules/xmem.rs`)
 
 - Removido `#[cfg(feature = "diagnostics")]` de `shadow::extent(address)` para consulta direta de buffers D3D12 registrados.
 - Adicionado registro leve de intervalos mesclados `ALLOCATIONS` (`BTreeMap<u64, u64>`) em `memory.rs` — alimentado diretamente por `xmem.rs` em `XMemVirtualAlloc(..., MEM_COMMIT)`, `map_inner` e limpo/dividido em `unmap_span` via `title_memory_alloc` / `title_memory_free` (**zero chamadas `VirtualQuery` no caminho quente**, evitando o stall de 8,8 ms em blocos de 1,1 GB documentado em `texture.rs`).
-- Implementado `plan_premap_cells(address, alloc_span, max_bytes)` com teto configurável por `VICTORY_MEMORY_PREMAP_MB` (padrão **`16` MiB** = 4 células de 4 MiB; `0` restaura o modo legado de 2 células):
-  - Quando a alocação inteira cabe no limite (ex.: estrutura BVH de 8–16 MiB), pré-mapeia **todas as células** (incluindo cabeçalhos antes de `address` e nós posteriores).
-  - Quando `address` cai dentro de um pool grande (ex.: heap sub-alocado de 512 MiB–1,1 GiB), centraliza uma janela limitada de `max_bytes` ao redor da célula de `address` (1 célula atrás + células à frente) sem esgotar o limite de `COPIES = 1023` nem inflar o copy-back.
-- Atualizado `Memory::take_faults()` para pré-mapear via `self.name(...)` em torno de páginas com fault (e registrar `copies` no log de aviso), e atualizado `draw.rs::memory_ready()` para também pré-mapear endereços resolvidos de `USER_VIEW_ADDRESS` em `Root::Table`.
+- **Endurecimento de commit após diagnóstico da Rodada 1 em Quarentena (OOM no limite de commit do Windows):**
+  - Na Rodada 1 ao vivo em 32 GB RAM (~37,7 GB de commit total no SO), todos os **53 pipelines** do construtor de BVH ativaram na RTX 4070 sem travamento de GPU nem falha de shader (`the ray-tracing structure builder runs: all of its programs have host pipelines pipelines=53`), porém `memory.rs` expandiu constantes especulativas e 819 faults de quarentena (`first=0x10000`) por 16 MiB cada (`copies=402 -> 645`, `loose windows 750 -> 942` = `3.768 MB`), levando o Windows a `0 MB left to commit` e causando `0xc0000005` (`read 0x8` e endereços `reserved, never committed` após falha de alocação do título).
+  - **4 correções cirúrgicas aplicadas na Rodada 2 em `crates/victory-gpu/src/memory.rs`:**
+    1. **Separação estrita entre endereços autoritativos e especulativos (`name` vs `name_speculative` vs `take_faults`):** `Root::View` e `USER_VIEW_ADDRESS` em buffers D3D12 já registrados (`shadow::extent`) mapeiam apenas aquele buffer em 1 cópia (sem células soltas extras); endereços autoritativos em memória solta usam `plan_premap_cells()` com teto padrão **`DEFAULT_PREMAP_MIB = 8` MiB** (2 células de 4 MiB; configurável por `VICTORY_MEMORY_PREMAP_MB`). Já constantes especulativas (`(lo, hi)` e `c << 8`) e readbacks de `take_faults()` exigem `allocation_extent(start).is_some()` (`require_tracked = true`, rejeitando endereços fora da memória do título como `0x10000`) e mapeiam apenas 1 célula/buffer, com teto de **`MAX_FAULT_COPIES_PER_FRAME = 16`** novas cópias/frame em `take_faults()`.
+    2. **Teto configurável de cópias permanentes (`VICTORY_MEMORY_MAX_COPIES`, padrão `DEFAULT_MAX_COPIES = 256`):** limita as janelas soltas não-evictáveis de `memory.rs` a ~1 GiB em máquinas de 32 GB (em vez de até 4 GiB em `COPIES = 1023`), verificado **antes** de chamar `shadow::find()`.
+    3. **Guarda de margem livre de commit do Windows (`VICTORY_MEMORY_COMMIT_FLOOR_MB`, padrão `DEFAULT_COMMIT_FLOOR_MIB = 1024` MiB; `0` desativa):** consulta `K32GetPerformanceInfo` (`has_commit_headroom`) **antes** de `shadow::find()` para pausar novas cópias raw no frame quando o commit livre do SO cair abaixo de 1 GiB, preservando margem para `VirtualAlloc` / `XMemVirtualAlloc` do título.
+    4. **Telemetria de atribuição (`MapStats`):** registra `from_root`, `from_const`, `from_fault`, `rejected_non_title` e `rejected_commit` nos avisos de fault/limite/commit para diagnóstico imediato nos logs.
 
 ---
 
@@ -65,11 +68,13 @@ Na arquitetura de ray tracing descrita em [`docs/fork-ray-tracing.md`](../../doc
 | :--- | :--- | :--- |
 | `VICTORY_BVH_BUILDER` | `0` (opt-in) | `1` habilita os 52 pipelines do construtor de BVH (regra *all-or-none*, agora 52/52 criados em `wave32`). |
 | `VICTORY_BVH_QUARANTINE` | `0` (opt-in) | `1` executa todos os 52 estágios do builder na GPU sem copiar escritas de volta para a memória CPU do título (modo seguro para primeira validação). |
-| `VICTORY_MEMORY_PREMAP_MB` | `16` | Limite máximo (em MiB) pré-mapeado por endereço raw nomeado em `memory.rs` (`0` = comportamento legado de 2 células de 4 MiB). |
+| `VICTORY_MEMORY_PREMAP_MB` | `8` | Limite máximo (em MiB) pré-mapeado por endereço raw autoritativo em memória solta (`0` = modo legado de 2 células de 4 MiB). |
+| `VICTORY_MEMORY_MAX_COPIES` | `256` | Teto de cópias permanentes numeradas em `memory.rs` (`1..=1023`), evitando explosão de janelas soltas de 4 MiB em 32 GB de RAM. |
+| `VICTORY_MEMORY_COMMIT_FLOOR_MB` | `1024` | Margem mínima (em MiB) de commit livre do Windows preservada antes de `memory.rs` alocar novas cópias (`0` desativa). |
 
 ---
 
-## 4. Verificação Automatizada e Lacunas Empíricas
+## 4. Verificação Automatizada, Resultados ao Vivo e Lacunas Empíricas
 
 ### Validado em Testes Automatizados e Offline na RTX 4070 (`wave32` + `dxil.dll`):
 - `victory-shader` (`wave64_tests`):
@@ -77,10 +82,15 @@ Na arquitetura de ray tracing descrita em [`docs/fork-ray-tracing.md`](../../doc
   - `non_uniform_readfirstlane_inside_wave_loop_is_still_refused` — prova negativa de soundness para semente por lane `v0`.
   - `dynamic_resource_heap_descriptor_address_uses_view_address_table` — valida emissão de `SLOT_VIEW_ADDRESSES` em `root_srvs` + `dxil.dll`.
   - `native_wave32_mask_elsewhere_widens_without_barriers` — valida `MASK_ELSEWHERE` com widening sem barreiras e execução no hardware RTX 4070 (`popcount(~exec_lo) == 22`).
-- `victory-gpu` (`memory::tests`): 4 testes unitários cobrindo `plan_premap_cells` (alocação completa, janela centralizada em pool de 1 GiB, fallback legado `max_bytes = 0` e endereço desconhecido) e merge/split de `ALLOCATIONS`.
-- `tests/phase5_ray_tracing.rs`: 3 testes de integração de regressão na suíte raiz `/tests`.
+- `victory-gpu` (`memory::tests`): 5 testes unitários cobrindo `plan_premap_cells` (alocação completa, janela centralizada em pool de 1 GiB, fallback legado `max_bytes = 0` e endereço desconhecido), merge/split de `ALLOCATIONS` e `has_commit_headroom` / constantes padrão (`8 / 256 / 1024`).
+- `tests/phase5_ray_tracing.rs`: 3 testes de integração de regressão na suíte raiz `/tests` (slots internos distintos, `DEFAULT_PREMAP_MIB = 8`, `DEFAULT_MAX_COPIES = 256`, `DEFAULT_COMMIT_FLOOR_MIB = 1024`, `has_commit_headroom`, pré-mapeamento limitado e teto de 128 GiB).
 - Validação offline `victory translate --validate --pipelines` (`VICTORY_HOST_MAX_WAVE=32`): **52/52** programas compute do builder + **5/5** programas de shadow-mask ray traversal validados no `dxil.dll` e com pipelines D3D12 criados na RTX 4070.
 
-### `[INCERTEZA]` Pendente de Execução ao Vivo pelo Usuário:
-- `[INCERTEZA]` Estabilidade ao vivo e contagem real de `title memory by address` faults em modo quarentena (`VICTORY_BVH_BUILDER=1` + `VICTORY_BVH_QUARANTINE=1`).
-- `[INCERTEZA]` Qualidade visual da iluminação indireta/sombras em interiores e personagens sombreados, bem como impacto de frame-time/VRAM no modo completo (`VICTORY_BVH_BUILDER=1` sem quarentena).
+### Validado ao Vivo na RTX 4070 (Rodada 1 — Quarentena, `live-run-phase5-quarantine.log`):
+- **Ativação completa dos pipelines do builder confirmada em runtime:** `the ray-tracing structure builder runs: all of its programs have host pipelines pipelines=53` — **0 travamentos de GPU, 0 `device removed`, 0 falhas de tradução em shaders de BVH ou shadow-mask**.
+- **Custo baixo da tabela de endereços do heap:** apenas 1 view heap host (`1.000.000` slots), ocupando 16 MiB totais.
+- **Crash diagnosticado e corrigido (Rodada 2):** exaustão do commit do Windows (`321 MB -> 0 MB left to commit` em ~37,7 GB de commit total do SO) causada por `copies=402 -> 645` (`loose windows 750 -> 942`) sob pré-mapeamento de 16 MiB em constantes especulativas e 819 faults de quarentena (`first=0x10000`). Corrigido com os 4 limites da Seção 2.3 + redução de `VICTORY_CARD_WINDOWS_MB` para `1024` nos launchers locais.
+
+### `[INCERTEZA]` Pendente de Reexecução ao Vivo pelo Usuário (Rodada 2):
+- `[INCERTEZA]` Estabilidade ao vivo da Rodada 2 em modo quarentena (`VICTORY_BVH_BUILDER=1` + `VICTORY_BVH_QUARANTINE=1`) com os novos limites de commit/cópias (`8 MiB` / `256` cópias / piso de `1024 MiB`) e inspeção dos contadores `from_root` / `from_const` / `from_fault` / `rejected_non_title`.
+- `[INCERTEZA]` Qualidade visual da iluminação indireta/sombras em interiores e personagens sombreados, bem como impacto de frame-time/VRAM/commit no modo completo (`VICTORY_BVH_BUILDER=1` sem quarentena).

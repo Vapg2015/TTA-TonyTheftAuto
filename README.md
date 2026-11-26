@@ -257,20 +257,26 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   `mask_dword()` + `widen()` to handle `MASK_ELSEWHERE` with zero barriers. All **5 remaining**
   shadow-mask ray traversal shaders now translate, validate with `dxil.dll`, and create real
   RTX 4070 pipelines (**64/64** `image_bvh*` shaders = 100%).
-- **Bounded raw 40-bit allocation extent pre-mapping (`victory-gpu/src/{memory.rs, shadow.rs,
-  draw.rs, lib.rs}`, `victory-hle/src/modules/xmem.rs`):**
+- **Bounded raw 40-bit allocation extent pre-mapping & Windows commit headroom guard
+  (`victory-gpu/src/{memory.rs, shadow.rs, draw.rs, lib.rs}`, `victory-hle/src/modules/xmem.rs`):**
   Connected `memory.rs` to registered D3D12 buffer extents (`shadow::extent`) and an O(log N)
   merged interval table (`title_memory_alloc` / `title_memory_free` fed from `XMemVirtualAlloc` and
-  physical-page map/unmap, avoiding kernel `VirtualQuery` stalls). Added `plan_premap_cells()`
-  capped by `VICTORY_MEMORY_PREMAP_MB` (default `16` MiB; `0` legacy 2-cell mode) to pre-map full
-  BVH allocations (or centered windows inside large pools without exhausting `COPIES = 1023`),
-  expanded `take_faults()` to pre-map around faulted pages, and fed `USER_VIEW_ADDRESS` table
-  addresses into `draw.rs::memory_ready()`.
-- **Added 11 Phase 5 tests (4 GPU/DXIL unit tests in `victory-shader`, 4 unit tests in
+  physical-page map/unmap, avoiding kernel `VirtualQuery` stalls), plus `USER_VIEW_ADDRESS`
+  addresses in `draw.rs::memory_ready()`. In live Quarantine Round 1 on the RTX 4070, all
+  **53/53 BVH builder pipelines activated cleanly with 0 GPU hangs or shader failures**, but
+  unbounded 16 MiB pre-mapping on speculative root constants and 819 quarantine faults
+  (`first=0x10000`) expanded `copies=402 -> 645` (`loose windows 750 -> 942`) and exhausted the
+  host's Windows OS commit limit (`321 -> 0 MB left to commit`). Round 2 hardened `memory.rs` with
+  single-copy mapping for registered D3D12 buffers, `DEFAULT_PREMAP_MIB = 8` MiB for authoritative
+  loose addresses, `require_tracked` + single-cell mapping for speculative constants and faults
+  (`MAX_FAULT_COPIES_PER_FRAME = 16`), a soft cap `VICTORY_MEMORY_MAX_COPIES` (default `256`), a
+  `K32GetPerformanceInfo` OS commit floor `VICTORY_MEMORY_COMMIT_FLOOR_MB` (default `1024` MiB,
+  checked before `shadow::find()`), and `MapStats` attribution telemetry.
+- **Added 12 Phase 5 tests (4 GPU/DXIL unit tests in `victory-shader`, 5 unit tests in
   `victory-gpu::memory` + 3 integration tests in `tests/phase5_ray_tracing.rs`)** and documented
-  architecture and switches in `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: live
-  RTX 4070 quarantine (`VICTORY_BVH_BUILDER=1` + `VICTORY_BVH_QUARANTINE=1`) and full ray-traced
-  lighting verification remain pending user execution.]`
+  architecture, Round 1 live diagnosis, and switches in
+  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 2 live RTX 4070 quarantine
+  and full ray-traced lighting verification remain pending user re-run.]`
 
 ### Newest (2026-11-25, night UTC)
 

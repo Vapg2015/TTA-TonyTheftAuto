@@ -57,14 +57,26 @@ use crate::shadow::Shadow;
 /// Copies that can be numbered (the run of heap slots is one longer). A
 /// listed frame of the opening cutscene names about 50 windows.
 const COPIES: u32 = 1023;
+/// Default soft cap on numbered raw-memory copies (`VICTORY_MEMORY_MAX_COPIES`,
+/// clamped to `1..=COPIES`): bounds permanent non-evictable 4 MiB loose
+/// windows to ~1 GiB on 32 GB hosts instead of up to 4 GiB.
+pub const DEFAULT_MAX_COPIES: u32 = 256;
+/// Minimum Windows system commit headroom (in MiB) kept free before `memory.rs`
+/// allocates new raw-memory copies (`VICTORY_MEMORY_COMMIT_FLOOR_MB`; `0`
+/// disables). Prevents BVH raw-memory bursts from exhausting the OS commit
+/// limit and crashing title `VirtualAlloc` / `XMemVirtualAlloc` calls.
+pub const DEFAULT_COMMIT_FLOOR_MIB: u64 = 1024;
+/// Maximum new raw-memory copies allocated from GPU fault readbacks in a
+/// single frame so quarantine / zero-pointer fault bursts cannot spike commit.
+const MAX_FAULT_COPIES_PER_FRAME: usize = 16;
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
-/// Default maximum bytes pre-mapped around a single named 40-bit title
-/// address (`VICTORY_MEMORY_PREMAP_MB`, in MiB; `0` reverts to the legacy
-/// 2-cell `[cell, cell + 4 MiB]` window).
-pub const DEFAULT_PREMAP_MIB: u64 = 16;
+/// Default maximum bytes pre-mapped around a single authoritative 40-bit title
+/// address outside D3D12 buffers (`VICTORY_MEMORY_PREMAP_MB`, in MiB; `0`
+/// reverts to the legacy 2-cell `[cell, cell + 4 MiB]` window).
+pub const DEFAULT_PREMAP_MIB: u64 = 8;
 
 /// Committed title memory allocations reported by the memory module
 /// (`XMemVirtualAlloc` / physical-page views), stored as merged
@@ -149,6 +161,50 @@ fn premap_max_bytes() -> u64 {
     })
 }
 
+fn max_copies() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let n = std::env::var("VICTORY_MEMORY_MAX_COPIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_MAX_COPIES)
+            .clamp(1, COPIES);
+        n as usize
+    })
+}
+
+fn commit_floor_bytes() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let mib = std::env::var("VICTORY_MEMORY_COMMIT_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_COMMIT_FLOOR_MIB);
+        mib.saturating_mul(1 << 20)
+    })
+}
+
+/// Pure check for whether `free_commit_bytes` leaves at least `floor_bytes`
+/// of OS commit headroom (`floor_bytes == 0` disables the guard).
+pub fn has_commit_headroom(free_commit_bytes: u64, floor_bytes: u64) -> bool {
+    floor_bytes == 0 || free_commit_bytes >= floor_bytes
+}
+
+fn system_commit_left_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    };
+    // SAFETY: plain out-struct with `cb` initialized to its size.
+    let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    info.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: valid pointer and byte size for `K32GetPerformanceInfo`.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return None;
+    }
+    let free_pages = info.CommitLimit.saturating_sub(info.CommitTotal) as u64;
+    Some(free_pages.saturating_mul(info.PageSize as u64))
+}
+
 /// Plans the 4 MiB cell base addresses to pre-map around `address` given an
 /// optional containing allocation `(start, len)` and a per-address byte cap
 /// `max_bytes` (`0` = legacy `[cell, cell + 4 MiB]` fallback).
@@ -207,6 +263,22 @@ pub fn plan_premap_cells(address: u64, alloc_span: Option<(u64, u64)>, max_bytes
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum MapSource {
+    Root,
+    Constant,
+    Fault,
+}
+
+#[derive(Default)]
+struct MapStats {
+    from_root: u32,
+    from_const: u32,
+    from_fault: u32,
+    rejected_non_title: u64,
+    rejected_commit: u64,
+}
+
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
@@ -220,6 +292,10 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// True once commit headroom fell below `commit_floor_bytes()` this frame.
+    commit_low: bool,
+    /// Copy attribution and guard counters for live diagnostics.
+    stats: MapStats,
 }
 
 // SAFETY: the mappings are of buffers the struct owns; all access is under
@@ -256,32 +332,83 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            commit_low: false,
+            stats: MapStats::default(),
         })
     }
 
     /// Gives the page of `address` its copy, if it has none and the memory
-    /// is the title's.
-    fn map(&mut self, address: u64) {
+    /// is the title's. Returns `true` if a brand-new copy slot was added.
+    fn map(&mut self, address: u64, require_tracked: bool, source: MapSource) -> bool {
         let page = address / PAGE;
         // The last entry stays empty: addresses past the directory read it.
         if page >= u64::from(MEMORY_PAGES) - 1 {
-            return;
+            return false;
         }
         // SAFETY: inside the directory's mapping.
         let entry = unsafe { self.directory.1.add(page as usize * 2) };
         // SAFETY: as above.
         if unsafe { entry.read() } != 0 {
-            return;
+            return false;
         }
         let start = page * PAGE;
         // A shader's pointer, or a constant taken for an address, may be
         // anything: only memory the title has.
         if self.refused.contains(&page) {
-            return;
+            return false;
+        }
+        // Speculative root constants and GPU fault readbacks (e.g. null-derived
+        // `0x10000` offsets in quarantine mode) must land inside registered
+        // title buffers or XMem allocations so non-title process memory is
+        // never wrapped in permanent 4 MiB host copies.
+        if require_tracked && allocation_extent(start).is_none() {
+            self.refused.insert(page);
+            self.stats.rejected_non_title += 1;
+            return false;
         }
         if !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
-            return;
+            return false;
+        }
+        // Check copy cap and Windows commit headroom BEFORE calling
+        // `shadow::find` so we never allocate an unnumbered 4 MiB loose copy
+        // when at the cap or when OS commit headroom is low.
+        let limit = max_copies();
+        if self.copies.len() >= limit {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    limit,
+                    from_root = self.stats.from_root,
+                    from_const = self.stats.from_const,
+                    from_fault = self.stats.from_fault,
+                    rejected_non_title = self.stats.rejected_non_title,
+                    "title memory by address: copy limit reached (VICTORY_MEMORY_MAX_COPIES); further raw pages read zeros"
+                );
+            });
+            return false;
+        }
+        let floor = commit_floor_bytes();
+        if floor > 0
+            && (self.commit_low
+                || system_commit_left_bytes()
+                    .is_some_and(|left| !has_commit_headroom(left, floor)))
+        {
+            self.commit_low = true;
+            self.stats.rejected_commit += 1;
+            static ONCE_COMMIT: std::sync::Once = std::sync::Once::new();
+            ONCE_COMMIT.call_once(|| {
+                tracing::warn!(
+                    copies = self.copies.len(),
+                    floor_mib = floor >> 20,
+                    from_root = self.stats.from_root,
+                    from_const = self.stats.from_const,
+                    from_fault = self.stats.from_fault,
+                    rejected_non_title = self.stats.rejected_non_title,
+                    "title memory by address: pausing new raw-memory copies to preserve Windows commit headroom (VICTORY_MEMORY_COMMIT_FLOOR_MB)"
+                );
+            });
+            return false;
         }
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
@@ -290,17 +417,24 @@ impl Memory {
             .filter(whole)
             .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
         else {
-            return;
+            return false;
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-            return;
+            return false;
         }
+        let mut added = false;
         let n = match self.copies.iter().position(|c| Arc::ptr_eq(c, &shadow)) {
             Some(n) => n,
-            None if self.copies.len() < COPIES as usize => {
+            None if self.copies.len() < limit => {
                 self.copies.push(shadow.clone());
+                added = true;
+                match source {
+                    MapSource::Root => self.stats.from_root += 1,
+                    MapSource::Constant => self.stats.from_const += 1,
+                    MapSource::Fault => self.stats.from_fault += 1,
+                }
                 let n = self.copies.len() - 1;
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
@@ -322,13 +456,7 @@ impl Memory {
                 }
                 n
             }
-            None => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros")
-                });
-                return;
-            }
+            None => return false,
         };
         let offset = shadow.offset_in(start).unwrap_or(0);
         // The offset first: a shader that sees the number sees it too.
@@ -337,6 +465,7 @@ impl Memory {
             entry.add(1).write_volatile(offset as u32);
             entry.write_volatile(n as u32 + 1);
         }
+        added
     }
 
     /// The pages shaders found empty since the last frame.
@@ -354,41 +483,67 @@ impl Memory {
                 unsafe { at.write_volatile(0) };
             }
         }
+        let limit = max_copies();
+        let mut added = 0usize;
+        for &page in &pages {
+            if added >= MAX_FAULT_COPIES_PER_FRAME || self.commit_low || self.copies.len() >= limit
+            {
+                break;
+            }
+            if self.map(u64::from(page) * PAGE, true, MapSource::Fault) {
+                added += 1;
+            }
+        }
         if !pages.is_empty() {
             // Each is an access that read 0 or was dropped.
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
                 tracing::warn!(
                     pages = pages.len(),
+                    added,
                     copies = self.copies.len(),
+                    from_root = self.stats.from_root,
+                    from_const = self.stats.from_const,
+                    from_fault = self.stats.from_fault,
+                    rejected_non_title = self.stats.rejected_non_title,
+                    rejected_commit = self.stats.rejected_commit,
                     first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
                     "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
                 );
             }
         }
-        for page in pages {
-            self.name(u64::from(page) * PAGE);
-        }
     }
 
-    /// What a dispatch names: pre-maps the bounded title allocation extent
-    /// around `address` (`plan_premap_cells`), falling back to the cell of
-    /// `address` and the 4 MiB cell after it when no allocation span is known.
+    /// Authoritative dispatch address (`Root::View` or `USER_VIEW_ADDRESS`):
+    /// a registered D3D12 title buffer maps its whole `Shadow` in one copy;
+    /// loose title memory pre-maps its bounded extent (`plan_premap_cells`).
     fn name(&mut self, address: u64) {
-        if self.copies.len() >= COPIES as usize {
+        if crate::shadow::extent(address).is_some() {
+            let _ = self.map(address, false, MapSource::Root);
+            return;
+        }
+        let _ = self.map(address, false, MapSource::Root);
+        if self.copies.len() >= max_copies() || self.commit_low {
             return;
         }
         let addr_cell = address & !(CELL - 1);
         let cells = plan_premap_cells(address, allocation_extent(address), premap_max_bytes());
-        self.map(address);
         for cell in cells {
-            if self.copies.len() >= COPIES as usize {
+            if self.copies.len() >= max_copies() || self.commit_low {
                 break;
             }
             if cell != addr_cell {
-                self.map(cell);
+                let _ = self.map(cell, false, MapSource::Root);
             }
         }
+    }
+
+    /// Speculative address extracted from root constants: only mapped if it
+    /// falls inside registered title memory, and limited to the single
+    /// containing buffer or 4 MiB cell so false-positive constants cannot
+    /// inflate RAM/commit usage.
+    fn name_speculative(&mut self, address: u64) {
+        let _ = self.map(address, true, MapSource::Constant);
     }
 }
 
@@ -414,6 +569,7 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.commit_low = false;
         m.take_faults();
     }
     let numbered = m.copies.len();
@@ -422,16 +578,16 @@ pub(crate) fn ready(
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units. A constant that only looks like one names
-    // memory nothing reads; one that is not the title's memory is refused.
+    // memory nothing reads; one that is not registered title memory is refused.
     for (i, &c) in constants.iter().enumerate() {
         if let Some(&high) = constants.get(i + 1)
             && (1..=0xFF).contains(&high)
             && c >= 0x1_0000
         {
-            m.name(u64::from(c) | u64::from(high) << 32);
+            m.name_speculative(u64::from(c) | u64::from(high) << 32);
         }
         if c >= 0x0100_0000 {
-            m.name(u64::from(c) << 8);
+            m.name_speculative(u64::from(c) << 8);
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
@@ -556,5 +712,18 @@ mod tests {
         );
         title_memory_free(base, 12 * MIB);
         assert_eq!(allocation_extent(base), None);
+    }
+
+    #[test]
+    fn commit_headroom_guard_respects_floor_and_zero_disable() {
+        let floor = DEFAULT_COMMIT_FLOOR_MIB * MIB;
+        assert_eq!(DEFAULT_PREMAP_MIB, 8);
+        assert_eq!(DEFAULT_MAX_COPIES, 256);
+        assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 1024);
+        assert!(has_commit_headroom(floor, floor));
+        assert!(has_commit_headroom(floor + 1, floor));
+        assert!(!has_commit_headroom(floor - 1, floor));
+        assert!(!has_commit_headroom(321 * MIB, floor));
+        assert!(has_commit_headroom(0, 0));
     }
 }

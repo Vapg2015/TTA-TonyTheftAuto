@@ -97,8 +97,8 @@ pub use indirect::compute_dispatch_x_chunks;
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use memory::{
-    DEFAULT_PREMAP_MIB, allocation_extent, plan_premap_cells, title_memory_alloc,
-    title_memory_free,
+    DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES, DEFAULT_PREMAP_MIB, allocation_extent,
+    has_commit_headroom, plan_premap_cells, title_memory_alloc, title_memory_free,
 };
 #[cfg(windows)]
 pub use watch::{

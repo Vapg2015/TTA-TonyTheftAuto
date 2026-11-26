@@ -5,7 +5,8 @@
 
 #[cfg(windows)]
 use victory_gpu::{
-    DEFAULT_PREMAP_MIB, allocation_extent, plan_premap_cells, title_memory_alloc, title_memory_free,
+    DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES, DEFAULT_PREMAP_MIB, allocation_extent,
+    has_commit_headroom, plan_premap_cells, title_memory_alloc, title_memory_free,
 };
 use victory_shader::emit::{
     MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_VIEW_ADDRESSES,
@@ -30,26 +31,33 @@ fn ray_tracing_root_srv_slots_are_distinct_and_non_overlapping() {
 #[test]
 fn raw_memory_premap_covers_full_bvh_allocation_and_bounds_large_pools() {
     const MIB: u64 = 1 << 20;
-    assert_eq!(DEFAULT_PREMAP_MIB, 16);
+    assert_eq!(DEFAULT_PREMAP_MIB, 8);
+    assert_eq!(DEFAULT_MAX_COPIES, 256);
+    assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 1024);
 
-    // 1) A 12 MiB BVH structure allocation fits within the 16 MiB default cap:
+    // Commit headroom guard preserves >= 1 GiB free OS commit (0 disables).
+    assert!(has_commit_headroom(1024 * MIB, DEFAULT_COMMIT_FLOOR_MIB * MIB));
+    assert!(!has_commit_headroom(321 * MIB, DEFAULT_COMMIT_FLOOR_MIB * MIB));
+    assert!(has_commit_headroom(0, 0));
+
+    // 1) An 8 MiB BVH structure allocation fits within the 8 MiB default cap:
     // naming an address near the end still pre-maps the header cell at the start.
     // Stay strictly below the 128 GiB directory ceiling (0x20_0000_0000).
     let bvh_base = 0x1a_0000_0000u64;
     title_memory_free(bvh_base, 64 * MIB);
-    title_memory_alloc(bvh_base, 12 * MIB);
-    let span = allocation_extent(bvh_base + 10 * MIB);
-    assert_eq!(span, Some((bvh_base, 12 * MIB)));
+    title_memory_alloc(bvh_base, 8 * MIB);
+    let span = allocation_extent(bvh_base + 6 * MIB);
+    assert_eq!(span, Some((bvh_base, 8 * MIB)));
 
-    let cells = plan_premap_cells(bvh_base + 10 * MIB + 0x100, span, DEFAULT_PREMAP_MIB * MIB);
+    let cells = plan_premap_cells(bvh_base + 6 * MIB + 0x100, span, DEFAULT_PREMAP_MIB * MIB);
     assert_eq!(
         cells,
-        vec![bvh_base, bvh_base + 4 * MIB, bvh_base + 8 * MIB],
-        "entire 12 MiB BVH allocation must be pre-mapped before first dispatch"
+        vec![bvh_base, bvh_base + 4 * MIB],
+        "entire 8 MiB BVH allocation must be pre-mapped before first dispatch"
     );
 
-    // 2) A 512 MiB pool must NOT exhaust COPIES: pre-mapping stays capped to 16 MiB
-    // centered around the named address (1 cell behind + 3 cells from address onward).
+    // 2) A 512 MiB pool must NOT exhaust COPIES: pre-mapping stays capped to 8 MiB
+    // centered around the named address (1 cell behind + address cell).
     let pool_base = 0x1b_0000_0000u64;
     title_memory_free(pool_base, 512 * MIB);
     title_memory_alloc(pool_base, 512 * MIB);
@@ -61,18 +69,11 @@ fn raw_memory_premap_covers_full_bvh_allocation_and_bounds_large_pools() {
         pool_span,
         DEFAULT_PREMAP_MIB * MIB,
     );
-    assert_eq!(bounded.len(), 4);
-    assert_eq!(
-        bounded,
-        vec![
-            pool_base + 124 * MIB,
-            pool_base + 128 * MIB,
-            pool_base + 132 * MIB,
-            pool_base + 136 * MIB,
-        ]
-    );
+    assert_eq!(bounded.len(), 2);
+    assert_eq!(bounded, vec![pool_base + 124 * MIB, pool_base + 128 * MIB]);
 
     // 3) Freeing a middle slice splits the tracked allocation cleanly.
+    title_memory_alloc(bvh_base + 8 * MIB, 4 * MIB);
     title_memory_free(bvh_base + 4 * MIB, 4 * MIB);
     assert_eq!(allocation_extent(bvh_base + MIB), Some((bvh_base, 4 * MIB)));
     assert_eq!(allocation_extent(bvh_base + 5 * MIB), None);

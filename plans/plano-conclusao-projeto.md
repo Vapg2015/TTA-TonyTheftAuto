@@ -180,13 +180,15 @@ flowchart TD
    - Adicionado o root SRV `SLOT_VIEW_ADDRESSES = 252` (`HostHeap::view_addresses` + `view_title_address` cobrindo buffers e `RAYTRACING_ACCELERATION_STRUCTURE`) para descritores dinâmicos de `RootType::ResourceHeap` lidos pelo endereço raw de 40 bits.
    - Estendido `mask_dword()` e `widen()` para suportar `MASK_ELSEWHERE` em compute nativo `wave32` com zero barreiras.
    - Validado offline com `victory translate --validate --pipelines` (`VICTORY_HOST_MAX_WAVE=32`): **5 de 5** programas de shadow-mask emitidos, **5 validados** no `dxil.dll` e **5 pipelines D3D12 criados** na RTX 4070 (**64/64** `image_bvh*` = 100%).
-3. **Mapeamento Completo Limitado de Alocações no Diretório de Memória por Endereço Raw (`crates/victory-gpu/src/{memory.rs, shadow.rs, draw.rs, lib.rs}`, `crates/victory-hle/src/modules/xmem.rs`):** ✅
-   - Conectado `memory.rs` a `shadow::extent` e ao registro mesclado `ALLOCATIONS` (`title_memory_alloc` / `title_memory_free` alimentado por `XMemVirtualAlloc` e map/unmap físico, sem `VirtualQuery`), com `plan_premap_cells()` limitado por `VICTORY_MEMORY_PREMAP_MB` (padrão `16` MiB), expansão em `take_faults()` e inclusão de `USER_VIEW_ADDRESS` em `draw.rs::memory_ready()`.
+3. **Mapeamento Limitado de Alocações Raw e Guarda de Commit Windows (`crates/victory-gpu/src/{memory.rs, shadow.rs, draw.rs, lib.rs}`, `crates/victory-hle/src/modules/xmem.rs`):** ✅
+   - Conectado `memory.rs` a `shadow::extent`, ao registro mesclado `ALLOCATIONS` (`title_memory_alloc` / `title_memory_free` sem `VirtualQuery`) e a `USER_VIEW_ADDRESS` em `draw.rs::memory_ready()`.
+   - Endurecido na Rodada 2 após o crash por exaustão de commit na Rodada 1 (`321 -> 0 MB left to commit` com `copies=402 -> 645`): caminho de 1 cópia para buffers registrados, `VICTORY_MEMORY_PREMAP_MB=8` apenas para endereços autoritativos soltos, filtro `require_tracked` + 1 célula para constantes especulativas e faults (`MAX_FAULT_COPIES_PER_FRAME=16`, rejeitando `0x10000`), teto `VICTORY_MEMORY_MAX_COPIES=256`, piso `VICTORY_MEMORY_COMMIT_FLOOR_MB=1024` via `K32GetPerformanceInfo` antes de `shadow::find()` e telemetria `MapStats`.
 4. **Validação ao Vivo com `VICTORY_BVH_QUARANTINE=1` e depois `VICTORY_BVH_BUILDER=1` (`[INCERTEZA]`):** ⏳
-   - Scripts locais gerados fora do repositório (`run-phase5-quarantine.ps1` e `run-phase5-full.ps1`) para o usuário validar primeiro em quarentena (0 crashes / contagem de faults) e em seguida habilitar o ciclo completo de iluminação indireta e sombras.
+   - **Rodada 1 (Quarentena) confirmou ao vivo na RTX 4070:** `the ray-tracing structure builder runs: all of its programs have host pipelines pipelines=53` com **0 hangs de GPU e 0 erros de shader**, mas sofreu OOM de commit em `memory.rs` (corrigido acima).
+   - **Rodada 2 (pendente de reexecução pelo usuário):** launchers locais (`run-phase5-quarantine.ps1` e `run-phase5-full.ps1`) atualizados com os padrões endurecidos (`8 / 256 / 1024`) e `VICTORY_CARD_WINDOWS_MB=1024`.
 5. **Entregáveis da Fase 5:** ✅
    - Código em `crates/victory-shader/src/emit/{uniform.rs, shader.rs, mod.rs, lower.rs, wave64_tests.rs}`, `crates/victory-gpu/src/{memory.rs, shadow.rs, descriptor/host.rs, pipeline/host.rs, draw.rs, lib.rs}` e `crates/victory-hle/src/modules/xmem.rs`.
-   - 11 novos testes (4 GPU/DXIL em `victory-shader`, 4 em `victory-gpu::memory` + 3 de integração em `tests/phase5_ray_tracing.rs`).
+   - 12 novos testes (4 GPU/DXIL em `victory-shader`, 5 em `victory-gpu::memory` + 3 de integração em `tests/phase5_ray_tracing.rs`).
    - Documentação completa em `plans/documentacao/ray-tracing-e-iluminacao.md`.
 
 ---
