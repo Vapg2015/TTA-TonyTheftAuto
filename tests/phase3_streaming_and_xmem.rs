@@ -157,14 +157,20 @@ fn texture_budget_smoothing_separates_loading_screens_from_3d_gameplay() {
         texture_stage_budget(250, 128, 3_000, true, Some(24), 40),
         (750, 384 << 20)
     );
-    // Gameplay (>= 256 draws) with smoothing: cap at 24 ms / 128 MiB so streaming drains smoothly.
+    // Room-entry / scene-transition backlog (>= 1024 due with catchup) is never starved
+    // even in 3D gameplay so walls and characters texture quickly.
     assert_eq!(
         texture_stage_budget(250, 128, 3_000, true, Some(24), 4_200),
+        (750, 384 << 20)
+    );
+    // Steady-state incremental gameplay streaming (< 1024 due, >= 256 draws) is smoothed to 24 ms.
+    assert_eq!(
+        texture_stage_budget(250, 128, 400, true, Some(24), 4_200),
         (24, 128 << 20)
     );
     // Gameplay without smoothing keeps exact upstream behavior.
     assert_eq!(
-        texture_stage_budget(250, 128, 3_000, true, None, 4_200),
-        (750, 384 << 20)
+        texture_stage_budget(250, 128, 400, true, None, 4_200),
+        (250, 128 << 20)
     );
 }

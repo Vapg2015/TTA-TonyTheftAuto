@@ -350,10 +350,10 @@ const PAGE: usize = 64 << 10;
 /// Win32 `VirtualFree` flag that merges contiguous exact placeholders into one.
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x0000_0001;
 /// Maximum logical destination pages processed per `MAPPING.write()` window in
-/// `map_alias_batch` so giant startup clears (50,000+ pages) do not starve
-/// concurrent readers while normal streaming batches (64–512 pages) take the
-/// lock only once.
-const BATCH_CHUNK_PAGES: usize = 512;
+/// `map_alias_batch` so giant startup clears (50,000+ pages) and heavy streaming
+/// batches do not hold the remapping write-lock for tens of milliseconds against
+/// concurrent readers (`VICTORY_TEXTURE_NO_WAIT=1`, `heap_textures`).
+const BATCH_CHUNK_PAGES: usize = 64;
 
 /// Whether `write_physical` / `page_window` (DirectStorage workers) reuse one
 /// persistent per-section host view instead of mapping and unmapping a
@@ -1039,7 +1039,11 @@ pub fn map_alias_batch_coalesced(ops: &[victory_gpu::resource::AliasOp], coalesc
         let mut changed: Vec<(usize, Option<Slice>)> = Vec::with_capacity(by_dest.len());
         let mut skipped_noops = 0u64;
         for (dest, target) in by_dest {
-            if dest_already_matches(physical, dest, target.as_ref()) {
+            // Only skip `None -> None` (unmapping an already-unmapped placeholder).
+            // Never skip `Some(slice)` even if `dest` already shows the same physical
+            // slice: the title may re-bind a reused page after DirectStorage wrote
+            // new bytes to it, relying on `title_memory_remapped` to refresh textures.
+            if target.is_none() && dest_already_matches(physical, dest, None) {
                 skipped_noops += 1;
                 continue;
             }
@@ -1052,10 +1056,39 @@ pub fn map_alias_batch_coalesced(ops: &[victory_gpu::resource::AliasOp], coalesc
             return true;
         }
 
-        // Merge contiguous changed destination pages into spans so `unmap`
-        // tears down any multi-page view covering the span ONCE (avoiding
-        // O(K^2) prefix/suffix re-maps) and emits ONE `title_memory_remapped`
-        // per contiguous span.
+        let mut all_ok = true;
+        let mut mapped_runs = 0u64;
+        let mut mapped_pages = 0u64;
+        let mut coalesced_runs = 0u64;
+
+        if !coalesce {
+            // 1-page-per-view mode (default): execute each destination page's
+            // `unmap_span` immediately followed by `map_inner` back-to-back.
+            // Keeps every page's unmapped window at ~20 us instead of leaving
+            // dozens of pages unmapped simultaneously across the chunk.
+            let mut exact_single: HashSet<usize> = HashSet::with_capacity(1);
+            for (dest, target) in changed {
+                exact_single.clear();
+                unmap_span(physical, dest, PAGE, Some(&mut exact_single));
+                if let Some(slice) = target {
+                    let exact = exact_single.contains(&dest);
+                    if map_inner(physical, dest, PAGE, slice, exact) {
+                        mapped_runs += 1;
+                        mapped_pages += 1;
+                    } else {
+                        all_ok = false;
+                    }
+                }
+            }
+            REMAP_STATS[0].fetch_add(mapped_runs, Ordering::Relaxed);
+            REMAP_STATS[1].fetch_add(mapped_pages, Ordering::Relaxed);
+            return all_ok;
+        }
+
+        // Coalesced mode (`VICTORY_REMAP_COALESCE=1|alt`): merge contiguous
+        // changed destination pages into spans so `unmap_span` tears down any
+        // multi-page view covering the span ONCE (avoiding O(K^2) prefix/suffix
+        // re-maps), then map contiguous physical runs via `MEM_COALESCE_PLACEHOLDERS`.
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for &(dest, _) in &changed {
             match spans.last_mut() {
@@ -1066,19 +1099,11 @@ pub fn map_alias_batch_coalesced(ops: &[victory_gpu::resource::AliasOp], coalesc
         let mut exact_single: HashSet<usize> = HashSet::new();
         for &(start, end) in &spans {
             unmap_span(physical, start, end - start, Some(&mut exact_single));
-            // Always notify the full changed span (including previously
-            // unmapped placeholders that are about to become mapped) so
-            // `watch::GUARDS.absent` and `descriptor::host::REMAPPED` stay exact.
-            victory_gpu::title_memory_remapped(start, end - start);
         }
 
         // Map all `Some(slice)` entries, coalescing contiguous runs of the same
-        // section when `coalesce` is active.
-        let mut all_ok = true;
+        // section.
         let mut i = 0;
-        let mut mapped_runs = 0u64;
-        let mut mapped_pages = 0u64;
-        let mut coalesced_runs = 0u64;
         while i < changed.len() {
             let (dest, Some(first)) = (&changed[i].0, changed[i].1.as_ref()) else {
                 i += 1;
@@ -1086,25 +1111,23 @@ pub fn map_alias_batch_coalesced(ops: &[victory_gpu::resource::AliasOp], coalesc
             };
             let dest = *dest;
             let mut run = 1usize;
-            if coalesce {
-                while i + run < changed.len() {
-                    let (next_dest, Some(next_slice)) =
-                        (&changed[i + run].0, changed[i + run].1.as_ref())
-                    else {
-                        break;
-                    };
-                    if *next_dest == dest + run * PAGE
-                        && Arc::ptr_eq(&first.section, &next_slice.section)
-                        && next_slice.index == first.index + run
-                    {
-                        run += 1;
-                    } else {
-                        break;
-                    }
+            while i + run < changed.len() {
+                let (next_dest, Some(next_slice)) =
+                    (&changed[i + run].0, changed[i + run].1.as_ref())
+                else {
+                    break;
+                };
+                if *next_dest == dest + run * PAGE
+                    && Arc::ptr_eq(&first.section, &next_slice.section)
+                    && next_slice.index == first.index + run
+                {
+                    run += 1;
+                } else {
+                    break;
                 }
             }
             if run > 1 {
-                if map_inner(physical, dest, run * PAGE, first.clone(), false, false) {
+                if map_inner(physical, dest, run * PAGE, first.clone(), false) {
                     mapped_runs += 1;
                     mapped_pages += run as u64;
                     coalesced_runs += 1;
@@ -1118,7 +1141,7 @@ pub fn map_alias_batch_coalesced(ops: &[victory_gpu::resource::AliasOp], coalesc
                             section: first.section.clone(),
                             index: first.index + k,
                         };
-                        if map_inner(physical, page_dest, PAGE, slice, false, false) {
+                        if map_inner(physical, page_dest, PAGE, slice, false) {
                             mapped_runs += 1;
                             mapped_pages += 1;
                         } else {
@@ -1128,7 +1151,7 @@ pub fn map_alias_batch_coalesced(ops: &[victory_gpu::resource::AliasOp], coalesc
                 }
             } else {
                 let exact = exact_single.contains(&dest);
-                if map_inner(physical, dest, PAGE, first.clone(), exact, false) {
+                if map_inner(physical, dest, PAGE, first.clone(), exact) {
                     mapped_runs += 1;
                     mapped_pages += 1;
                 } else {
@@ -1330,7 +1353,7 @@ fn prepare_placeholder(base: usize, len: usize) -> bool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, preparing
 /// exact placeholder boundaries (splitting or coalescing placeholders as needed).
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    map_inner(physical, base, len, slice, false, true)
+    map_inner(physical, base, len, slice, false)
 }
 
 fn map_inner(
@@ -1339,7 +1362,6 @@ fn map_inner(
     len: usize,
     slice: Slice,
     exact_placeholder: bool,
-    notify_remap: bool,
 ) -> bool {
     let map_now = || unsafe {
         MapViewOfFile3(
@@ -1398,10 +1420,10 @@ fn map_inner(
     } else {
         slice.section.mark_committed(slice.index, pages);
     }
-    if notify_remap {
-        // New contents, read-write: the GPU side's copies no longer guard it.
-        victory_gpu::title_memory_remapped(base, len);
-    }
+    // New contents, read-write: emitted strictly AFTER `MapViewOfFile3` + `commit`
+    // and right BEFORE `title_memory_view` so event-only `GUARDS.absent` and
+    // `descriptor::host::REMAPPED` never observe an unmapped placeholder.
+    victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(
         base,
@@ -1511,13 +1533,10 @@ fn unmap_span(
                 }
             }
         }
-        // Only notify when `exact_single` is `None` (direct `unmap` caller) OR
-        // when this removed view extends outside `[base, end)` (the caller of
-        // `unmap_span` with `exact_single.is_some()` emits one merged
-        // notification for `[base, end)` itself).
-        if exact_single.is_none() || at < base || at + size > end {
-            victory_gpu::title_memory_remapped(at, size);
-        }
+        // Always remove the outgoing view from `inplace::VIEWS` and `watch::GUARDS`
+        // before unmapping it, and notify kept prefix/suffix views AFTER their
+        // `MapViewOfFile3` completes so event-only `GUARDS.absent` never gets stuck.
+        victory_gpu::title_memory_remapped(at, size);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         unsafe {
             UnmapViewOfFile2(
@@ -1535,7 +1554,7 @@ fn unmap_span(
         {
             set.insert(at);
         }
-        if at < base && !map_inner(physical, at, base - at, slice.clone(), false, false) {
+        if at < base && !map_inner(physical, at, base - at, slice.clone(), false) {
             tracing::error!(
                 address = format_args!("{at:#x}"),
                 len = base - at,
@@ -1549,7 +1568,6 @@ fn unmap_span(
                 end,
                 at + size - end,
                 Slice { index, ..slice },
-                false,
                 false,
             ) {
                 tracing::error!(

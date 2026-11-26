@@ -50,18 +50,17 @@ Nas sessões reais da Fase 2 com cache de shaders e biblioteca de pipelines D3D1
 - Introduzido `victory_gpu::resource::AliasOp` (`Map`, `Repeat`, `Unmap`) e o callback em lote `use_page_mapper_batch` conectado em `d3d12x.rs` a `xmem::map_alias_batch`.
 - `queue::copy_page_mappings` acumula todas as operações dos batches/ranges e invoca `map_alias_batch(&ops)` uma única vez.
 - `xmem::map_alias_batch` (e o helper determinístico `map_alias_batch_coalesced`):
-  - Processa em blocos de até `BATCH_CHUNK_PAGES = 512` páginas sob um único par de locks `PHYSICAL.lock()` + `title_memory_remapping()` (evitando inanição de leitores em limpezas massivas de inicialização e reduzindo centenas de aquisições de lock para 1–2 por frame de streaming).
-  - Resolve dependências encadeadas dentro do bloco (`overlay`), deduplica múltiplas escritas ao mesmo destino (*last writer wins*) e ignora *no-ops* (`dest_already_matches`).
-  - Agrupa destinos contíguos em spans antes de chamar `unmap_span`, desmontando views multi-página uma única vez (eliminando o custo $O(K^2)$) e emitindo uma única notificação `title_memory_remapped` por span contínuo.
-  - Em remapeamentos 1:1 onde `unmap_span` acabou de produzir um placeholder exato de 64 KiB (`exact_single`), `map_inner` vai direto para `MapViewOfFile3` sem `VirtualQuery` nem `VirtualFree`.
-  - Implementado `prepare_placeholder(base, len)` usando `VirtualQuery` + `MEM_PRESERVE_PLACEHOLDER` (corte de bordas externas desalinhadas) + **`MEM_COALESCE_PLACEHOLDERS` (`0x0000_0001`)** para fundir placeholders fragmentados em um placeholder exato.
-  - Adicionado switch **`VICTORY_REMAP_COALESCE=1|alt`** (desligado por padrão para validação A/B segura): coalesce páginas de destino contíguas **somente** quando pertencem à mesma seção com índices físicos estritamente consecutivos (`Arc::ptr_eq(&first.section, &next.section) && next.index == first.index + run`), com fallback automático página a página caso `MapViewOfFile3` falhe (garantindo zero páginas descartadas) e telemetria a cada fase de 20 s no modo `alt`.
+  - Processa em blocos de até `BATCH_CHUNK_PAGES = 64` páginas sob um único par de locks `PHYSICAL.lock()` + `title_memory_remapping()` (reduzindo centenas de aquisições de lock em ~80% enquanto limita a duração de `MAPPING.write()` a poucos ms).
+  - Resolve dependências encadeadas dentro do bloco (`overlay`), deduplica múltiplas escritas ao mesmo destino (*last writer wins*) e pula apenas *no-ops* `None -> None` (nunca pula `Some(slice)` para garantir que `title_memory_remapped` atualize texturas quando páginas são reusadas).
+  - Em modo padrão (`coalesce = false`, 1 página/view), executa `unmap_span` + `map_inner` página a página imediatamente em sequência (janela de página desmapeada de ~20 µs, com caminho rápido `exact_single` que pula `VirtualQuery`/`VirtualFree` em placeholders exatos de 64 KiB).
+  - Emite `title_memory_remapped` sempre **após** `MapViewOfFile3` + `commit` (e imediatamente antes de `title_memory_view`), tanto em remapeamentos normais quanto em prefixo/sufixo de `unmap_span`, evitando que `VICTORY_ABSENT_ONCE=1` (`ABSENT_EVENT_ONLY`) marque uma página recém-mapeada como ausente de forma persistente.
+  - Implementado `prepare_placeholder(base, len)` usando `VirtualQuery` + `MEM_PRESERVE_PLACEHOLDER` + `MEM_COALESCE_PLACEHOLDERS` (`0x0000_0001`), mantendo a coalescência multi-página atrás do switch experimental **`VICTORY_REMAP_COALESCE=1|alt`** (desligado por padrão após o teste A/B comprovar que é mais lenta e expõe corrida de unmap de páginas vizinhas).
 
 ### 2.4. Orçamento Cumulativo e Suavização de Upload de Texturas (`draw.rs`, `lib.rs`)
 - Adicionado acumulador por frame `SPENT_US: AtomicU64` em `heap_textures` para que múltiplos passes não-early/não-bake compartilhem um único orçamento de tempo por frame (preservando os orçamentos dedicados de `early_textures` e passes de bake).
-- Adicionado switch opt-in **`VICTORY_TEXTURE_SMOOTH_MS=<ms>`** (ex.: `24`) e função pura `victory_gpu::texture_stage_budget`:
-  - Em telas de carregamento (`recent_draws < 256`), mantém o orçamento completo (`250 ms`, até `3×` catchup = `750 ms` quando `due_len >= 1024`) para não desacelerar loads.
-  - Em gameplay 3D ativo (`recent_draws >= 256`), limita o tempo acumulado de upload por frame a `smooth_ms` (e desativa o burst `3×`), drenando texturas de streaming suavemente entre frames sem picos de 185–250 ms.
+- Adicionado switch opt-in **`VICTORY_TEXTURE_SMOOTH_MS=<ms>`** e função pura `victory_gpu::texture_stage_budget`:
+  - Preserva **sempre** o orçamento `3×` de catchup (`750 ms` / `3×` MB) em backlogs de entrada de cena (`catchup && due_len >= 1024`) para que paredes e personagens carreguem texturas rapidamente sem ficar pretos.
+  - Em streaming incremental estável (`due_len < 1024`) durante gameplay 3D (`recent_draws >= 256`), permite limitar o tempo acumulado de upload por frame a `smooth_ms`.
 
 ---
 
@@ -70,12 +69,33 @@ Nas sessões reais da Fase 2 com cache de shaders e biblioteca de pipelines D3D1
 | Variável | Valores | Padrão | Comportamento |
 |----------|---------|--------|---------------|
 | `VICTORY_XMEM_PERSISTENT_VIEW` | `1` / `0` | `1` (ativo) | Reutiliza uma view persistente por seção `SEC_RESERVE` em `write_physical`/`page_window` (DirectStorage). `0` volta para views temporárias por leitura. |
-| `VICTORY_REMAP_COALESCE` | `0` / `1` / `alt` | `0` (desligado) | Coalesce runs fisicamente contínuos em `map_alias_batch` usando `MEM_COALESCE_PLACEHOLDERS`. `alt` alterna 20 s ligado / 20 s desligado registrando telemetria completa no log. |
-| `VICTORY_TEXTURE_SMOOTH_MS` | `<ms>` (ex.: `24`) | unset (desligado) | Limita o orçamento cumulativo de tempo por frame de `heap_textures` durante gameplay 3D (`>= 256` draws), mantendo velocidade máxima em telas de loading (`< 256` draws). |
+| `VICTORY_REMAP_COALESCE` | `0` / `1` / `alt` | `0` (desligado — experimental) | Coalesce runs fisicamente contínuos em `map_alias_batch` usando `MEM_COALESCE_PLACEHOLDERS`. Empiricamente mais lento que 1 pág/view + `exact_single` no PC alvo e sujeito a desmapear temporariamente texturas vizinhas sob `VICTORY_TEXTURE_NO_WAIT=1`. |
+| `VICTORY_TEXTURE_SMOOTH_MS` | `<ms>` | unset (desligado) | Limita o orçamento cumulativo por frame de `heap_textures` apenas em streaming incremental (`due_len < 1024`, `>= 256` draws), preservando o catchup `3×` em backlogs (`>= 1024`). |
 
 ---
 
-## 4. Testes Adicionados e Verificação
+## 4. Resultados Empíricos ao Vivo (i7-12700KF + RTX 4070 12 GB)
+
+Executadas **2 sessões reais (~17,5 min totais, 0 crashes, 0 panics, 0 perdas de dispositivo)** comparadas diretamente ao baseline da Fase 2 (`pages4` / `pages5`):
+
+| Métrica (mundo 3D, `>= 500` draws) | Fase 2 (`pages4` / `pages5`) | Fase 3 Rodada 1 (`COALESCE=OFF` / `ON`, `SMOOTH=24`) | Fase 3 Rodada 2 (`COALESCE=0`, pós-fix remap & backlog) |
+|---|---:|---:|---:|
+| **Frames longos (média)** | 472,8 ms / 407,8 ms | **269,2 ms** (`OFF`) / 298,8 ms (`ON`) | **304,5 ms (-25% a -36%)** |
+| **Remapping nos longos (média)** | 232,8 ms / 194,3 ms | **129,6 ms** (`OFF`) / 134,8 ms (`ON`) | **162,9 ms (-16% a -30%)** |
+| **Chamadas de lock `remapping`/frame** | 662,1 / 773,0 | **137,3** (`OFF`) / 145,2 (`ON`) | **133,4 (-80% a -83%)** |
+| **Frames usuais (média / submit)** | 117,8–125,2 ms (94,6–101,7 ms) | **102,6 ms (81,4 ms)** (`OFF`) | **103,1 ms (82,6 ms)** |
+| **Texturas enviadas / `passed unmapped`** | 86.132 / 19.517 (`pages4`) | 84.230 / 31.651 *(estrangulado + corrida)* | **92.750 / 14.847** *(restaurado)* |
+| **Avisos `os error 487` / fallbacks** | 0 | 0 (`OFF`) / **63 (`ON`)** | **0** |
+
+### Descobertas Empíricas Principais
+1. **Batching + `HashSet` $O(1)$ + Views Persistentes + `exact_single` (1 pág/view)** entregou queda consistente de **-25% a -43%** nos frames longos de streaming, **-80%** nas aquisições de lock `remapping`, **-15 ms** nos frames usuais (`118–125 ms -> 103 ms`, submit `95–102 ms -> 82 ms`) e **0 avisos `os error 487`**.
+2. **`VICTORY_REMAP_COALESCE=ON` (multi-página) foi descartado como padrão:** no mesmo teste A/B de 20 s, foi mais lento (`298,8` vs `269,2 ms`; `Remap` `134,8` vs `129,6 ms`), gerou **63** fallbacks `os error 487` em fronteiras de reservas distintas e elevou em **+22%** os faults de página ausente em `plaincopy` (`12,09 -> 14,74`/frame) porque `UnmapViewOfFile2` desmapeia temporariamente texturas vizinhas da mesma view.
+3. **Correção da notificação pós-`MapViewOfFile3` e do backlog `texture_stage_budget`:** reduziu `passed over unmapped` pela metade (`31.651 -> 14.847`) e restaurou o carregamento rápido de paredes e roupas (`92.750` texturas enviadas, `6.700–7.888` na fila).
+4. **Endurecimento pós-Rodada 2:** `BATCH_CHUNK_PAGES` reduzido de `512` para `64` (limitando o lock `MAPPING.write()` contra picos de 49–84 ms/chamada), unmap→map imediato por página no modo padrão (janela de ~20 µs em vez de dezenas de ms) e remoção do skip de *no-op* `Some -> Some`.
+
+---
+
+## 5. Testes Adicionados e Verificação
 
 - **Testes unitários adicionados (4):**
   - `victory_hle::modules::xmem::tests::sec_reserve_cross_view_commit_and_persistent_view_are_coherent`
@@ -94,7 +114,6 @@ Nas sessões reais da Fase 2 com cache de shaders e biblioteca de pipelines D3D1
 
 ---
 
-## 5. Pontos Pendentes de Confirmação ao Vivo (`[INCERTEZA]`)
+## 6. Pontos Abertos (`[INCERTEZA]`)
 
-- `[INCERTEZA]` A confirmação visual em gameplay real de ausência total de corrupção em rostos (pretos/vermelhos) durante ciclos `ON` de `VICTORY_REMAP_COALESCE=alt` e a medição empírica da redução de `RemapMs`, `DiskMs` e `TexMs` no PC alvo (i7-12700KF + RTX 4070 12 GB) dependem da sessão de teste ao vivo com o perfil `diag`.
-- `[INCERTEZA]` O valor ótimo de `VICTORY_TEXTURE_SMOOTH_MS` (ponto inicial sugerido: `24 ms`) entre fluidez de frame e velocidade de carregamento de mips de alta resolução em movimento rápido será calibrado com os dados da sessão ao vivo.
+- `[INCERTEZA]` Na Rodada 2 ainda foram observados rostos intermitentemente pretos ou com pontos coloridos em alguns NPCs — fenômeno já documentado no fork upstream (*"face faults come and go between launches"* em `README.md`, combinado com pressão de VRAM de `5.865` passes sem espaço em `9,83 / 10,88 GB`, `11.620` slots de texturas colocadas escritos pelo DirectStorage após o primeiro upload sob `VICTORY_PAGE_WRITES=guards`, e ausência da iluminação indireta/RT da Fase 5). O endurecimento pós-Rodada 2 (`BATCH_CHUNK_PAGES = 64` + unmap→map imediato por página + não pular `Some -> Some`) reduz em ~4.000× a janela de corrida no `xmem`, ficando a validação visual isolada (incluindo teste opcional com `VICTORY_XMEM_PERSISTENT_VIEW=0` ou `VICTORY_PAGE_WRITES=1`) registrada para verificação.

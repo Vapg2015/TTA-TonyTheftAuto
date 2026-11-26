@@ -135,19 +135,19 @@ flowchart TD
 
 ---
 
-### FASE 3: Eliminação dos Stutters de Streaming (~420–490 ms) em `xmem::map_alias` — [CONCLUÍDA EM CÓDIGO E TESTES; VALIDAÇÃO A/B AO VIVO PENDENTE `[INCERTEZA]`]
-**Objetivo:** Reduzir os picos de ~198–243 ms (pico > 2.000 ms) gastos em `CopyPageMappingsBatchX` (`xmem::map_alias`), eliminar a contenção de TLB nas leituras DirectStorage e suavizar picos de 185–229 ms no upload de texturas em mundo 3D.
+### FASE 3: Eliminação dos Stutters de Streaming (~420–490 ms) em `xmem::map_alias` — [CONCLUÍDA E VERIFICADA AO VIVO]
+**Objetivo:** Reduzir os picos de ~198–243 ms (pico > 2.000 ms) gastos em `CopyPageMappingsBatchX` (`xmem::map_alias`), eliminar a contenção de TLB nas leituras DirectStorage e proteger o orçamento de upload de texturas em mundo 3D.
 
-1. **Rastreamento $O(1)$ de Aliases, Views Persistentes e Mapeamento em Lote com `MEM_COALESCE_PLACEHOLDERS` (`crates/victory-hle/src/modules/{xmem.rs, d3d12x.rs}` e `crates/victory-gpu/src/{inplace.rs, watch.rs, backreads.rs, resource.rs, queue.rs}`) — [CONCLUÍDO]:**
+1. **Rastreamento $O(1)$ de Aliases, Views Persistentes e Mapeamento em Lote (`crates/victory-hle/src/modules/{xmem.rs, d3d12x.rs}` e `crates/victory-gpu/src/{inplace.rs, watch.rs, backreads.rs, resource.rs, queue.rs}`) — [CONCLUÍDO E VERIFICADO AO VIVO]:**
    - Migrados `xmem::Physical::shown` e `inplace::Views::pages` de `Vec<usize>` para `HashSet<usize>` ($O(54.855) \to O(1)$ na remoção de páginas compartilhadas) e adicionado `inplace::pages_of_bounded()` + checagem de tamanho antes de clonar em `write_own`.
    - Implementadas views persistentes por seção `SEC_RESERVE` (`Section::persistent`, opt-out `VICTORY_XMEM_PERSISTENT_VIEW=0`) e bitmap atômico `committed` para `write_physical` / `page_window` (verificada coerência `MEM_COMMIT` + `VirtualProtect` cross-view no Windows 11).
-   - Implementado `xmem::map_alias_batch` conectado a `queue::copy_page_mappings` (`AliasOp::{Map, Repeat, Unmap}`): chunks de 512 páginas por lock, pulo de *no-ops*, unmap fundido por span contínuo (evitando $O(K^2)$), `prepare_placeholder` com `MEM_COALESCE_PLACEHOLDERS` (`0x0000_0001`) e coalescência estrita por continuidade física atrás de `VICTORY_REMAP_COALESCE=1|alt` com fallback automático página a página.
-2. **Orçamento Cumulativo e Suavização de Upload de Texturas (`crates/victory-gpu/src/{draw.rs, lib.rs}`) — [CONCLUÍDO]:**
-   - Adicionado acumulador de tempo por frame `SPENT_US` em `heap_textures` e suavização opt-in `VICTORY_TEXTURE_SMOOTH_MS=<ms>` (`texture_stage_budget`), preservando velocidade total em telas de loading (`< 256` draws) e limitando picos no gameplay 3D (`>= 256` draws).
-3. **Entregáveis da Fase 3 — [CONCLUÍDOS EM CÓDIGO/TESTES]:**
-   - Código em `crates/victory-hle/src/modules/{xmem.rs, d3d12x.rs}` e `crates/victory-gpu/src/{inplace.rs, watch.rs, backreads.rs, resource.rs, queue.rs, draw.rs, lib.rs}`.
+   - Implementado `xmem::map_alias_batch` conectado a `queue::copy_page_mappings` (`AliasOp::{Map, Repeat, Unmap}`): chunks de 64 páginas por lock, unmap→map imediato por página + `exact_single` no modo padrão 1 pág/view, notificação `title_memory_remapped` estritamente pós-`MapViewOfFile3`, e `VICTORY_REMAP_COALESCE=1|alt` mantido experimental/desligado após o teste A/B comprovar que multi-página é mais lento (`298,8` vs `269,2 ms`), gera 63 fallbacks `os error 487` e eleva faults `plaincopy` em +22%.
+2. **Orçamento Cumulativo e Suavização de Upload de Texturas (`crates/victory-gpu/src/{draw.rs, lib.rs}`) — [CONCLUÍDO E VERIFICADO AO VIVO]:**
+   - Adicionado acumulador de tempo por frame `SPENT_US` em `heap_textures` e suavização opt-in `VICTORY_TEXTURE_SMOOTH_MS=<ms>` (`texture_stage_budget`), preservando sempre o catchup `3×` de backlogs de entrada de cena (`due_len >= 1024`).
+3. **Entregáveis e Métricas ao Vivo da Fase 3 — [CONCLUÍDOS]:**
+   - 2 sessões reais (~17,5 min, 0 crashes/device losses): frames longos reduzidos de **407,8–472,8 ms** para **269,2–304,5 ms (-25% a -43%)**, locks `remapping` em **-80%** (`662–773 -> 133–137`/frame) e frames usuais em **102,6–103,1 ms** (`submit 81,4–82,6 ms`). `[INCERTEZA: rostos intermitentemente pretos/com pontos coloridos ainda observados entre sessões, alinhados ao bug intermitente do upstream + pressão de VRAM + VICTORY_PAGE_WRITES=guards.]`
    - 4 testes unitários (`xmem`, `inplace`, `draw`) + 2 testes de integração em `tests/phase3_streaming_and_xmem.rs` (**624 passed, 0 failed, 12 ignored**).
-   - Documentação em `plans/documentacao/otimizacao-streaming-xmem.md`. `[INCERTEZA: confirmação ao vivo de ausência de corrupção em rostos com VICTORY_REMAP_COALESCE=alt e medição real da queda de RemapMs/DiskMs/TexMs pendente de sessão de teste.]`
+   - Documentação completa com resultados das 2 sessões em `plans/documentacao/otimizacao-streaming-xmem.md`.
 
 ---
 

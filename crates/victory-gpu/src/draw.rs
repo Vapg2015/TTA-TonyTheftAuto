@@ -491,14 +491,15 @@ fn mesh_kept(pipeline: usize) -> bool {
 
 /// Computes the `(time_ms, bytes_limit)` budget for one `heap_textures` pass.
 ///
-/// - When `smooth_ms` (`VICTORY_TEXTURE_SMOOTH_MS`) is configured and the
-///   previous frame had active 3D gameplay draws (`recent_draws >= 256`),
-///   caps per-frame texture upload time to `smooth_ms` (without 3× catchup
-///   multiplication) so camera-movement streaming drains smoothly across frames
-///   instead of causing 185–250 ms recording-thread spikes.
+/// - When `catchup && due_len >= 1024` (scene load or entering a new room with
+///   thousands of untextured surfaces), always preserves the full `3×` catchup
+///   budget so walls and characters texture quickly instead of staying black.
+/// - For steady-state incremental streaming (`due_len < 1024`), when
+///   `smooth_ms` (`VICTORY_TEXTURE_SMOOTH_MS`) is configured and the previous
+///   frame had active 3D gameplay draws (`recent_draws >= 256`), caps
+///   per-frame texture upload time to `smooth_ms`.
 /// - During loading screens (`recent_draws < 256`) or when `smooth_ms` is
-///   unset, preserves the full `base_ms` / `base_mb` budget (and 3× catchup
-///   when `catchup && due_len >= 1024`).
+///   unset, preserves the full `base_ms` / `base_mb` budget.
 pub fn texture_stage_budget(
     base_ms: u64,
     base_mb: u64,
@@ -507,6 +508,12 @@ pub fn texture_stage_budget(
     smooth_ms: Option<u64>,
     recent_draws: u64,
 ) -> (u64, u64) {
+    if catchup && due_len >= 1024 {
+        return (
+            base_ms.saturating_mul(3),
+            base_mb.saturating_mul(3).saturating_mul(1 << 20),
+        );
+    }
     if let Some(smooth) = smooth_ms
         && recent_draws >= 256
     {
@@ -515,14 +522,7 @@ pub fn texture_stage_budget(
             base_mb.saturating_mul(1 << 20),
         );
     }
-    if catchup && due_len >= 1024 {
-        (
-            base_ms.saturating_mul(3),
-            base_mb.saturating_mul(3).saturating_mul(1 << 20),
-        )
-    } else {
-        (base_ms, base_mb.saturating_mul(1 << 20))
-    }
+    (base_ms, base_mb.saturating_mul(1 << 20))
 }
 
 /// Draws recorded on the host GPU since the last frame line.
@@ -3847,9 +3847,13 @@ mod tests {
         assert_eq!(texture_stage_budget(250, 128, 2_000, true, Some(24), 12), (750, 384 << 20));
         assert_eq!(texture_stage_budget(250, 128, 500, true, Some(24), 255), (250, 128 << 20));
 
-        // Active 3D gameplay (>= 256 draws) caps per-frame upload time to `smooth_ms` and disables 3x burst.
-        assert_eq!(texture_stage_budget(250, 128, 2_000, true, Some(24), 256), (24, 128 << 20));
-        assert_eq!(texture_stage_budget(250, 128, 5_000, true, Some(24), 5_000), (24, 128 << 20));
+        // Large room-entry backlogs (>= 1024 due with catchup) are NEVER throttled even in 3D gameplay.
+        assert_eq!(texture_stage_budget(250, 128, 2_000, true, Some(24), 256), (750, 384 << 20));
+        assert_eq!(texture_stage_budget(250, 128, 5_000, true, Some(24), 5_000), (750, 384 << 20));
+
+        // Steady-state incremental streaming (< 1024 due, >= 256 draws) caps upload time to `smooth_ms`.
+        assert_eq!(texture_stage_budget(250, 128, 512, true, Some(24), 256), (24, 128 << 20));
+        assert_eq!(texture_stage_budget(250, 128, 2_000, false, Some(24), 5_000), (24, 128 << 20));
         // Smoothing is clamped into [1, base_ms].
         assert_eq!(texture_stage_budget(250, 128, 100, true, Some(0), 1_000), (1, 128 << 20));
         assert_eq!(texture_stage_budget(250, 128, 100, true, Some(999), 1_000), (250, 128 << 20));

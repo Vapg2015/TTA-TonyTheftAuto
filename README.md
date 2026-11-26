@@ -147,22 +147,32 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   verified on Windows 11 for `SEC_RESERVE` cross-view `MEM_COMMIT` + `VirtualProtect` coherence).
 - **Batched `CopyPageMappingsBatchX` with `MEM_COALESCE_PLACEHOLDERS` (`resource.rs`, `queue.rs`,
   `d3d12x.rs`, `xmem.rs`):**
-  Introduced `AliasOp` (`Map`, `Repeat`, `Unmap`) and `xmem::map_alias_batch`, processing up to 512
-  pages per `PHYSICAL` + `MAPPING.write()` lock window, skipping no-ops, merging contiguous
-  destination unmaps (eliminating O(K²) partial-view re-map churn and duplicate remap notifications),
-  skipping redundant `VirtualFree` on exact 64 KiB recycled placeholders, and fixing placeholder
-  merging via `MEM_COALESCE_PLACEHOLDERS` (`0x0000_0001`). Added opt-in
-  `VICTORY_REMAP_COALESCE=1|alt` coalescing strictly contiguous physical runs with automatic
-  page-by-page fallback.
-- **Cumulative per-frame texture upload budget & gameplay smoothing (`draw.rs`, `lib.rs`):**
+  Introduced `AliasOp` (`Map`, `Repeat`, `Unmap`) and `xmem::map_alias_batch`, processing up to 64
+  pages per `PHYSICAL` + `MAPPING.write()` lock window, executing back-to-back per-page unmap/map
+  with recycled exact 64 KiB placeholders in default 1-page/view mode (~20 µs unmapped window), and
+  emitting `title_memory_remapped` strictly after `MapViewOfFile3` + `commit` (eliminating races
+  with event-only `VICTORY_ABSENT_ONCE=1`). Added opt-in experimental
+  `VICTORY_REMAP_COALESCE=1|alt` (`MEM_COALESCE_PLACEHOLDERS` + fallback); live A/B testing showed
+  multi-page coalescing was slower (`298.8` vs `269.2 ms` long frames), triggered 63 `os error 487`
+  cross-reservation fallbacks, and increased `plaincopy` missing-page faults by +22% via neighbor
+  view splits, so it stays off by default.
+- **Cumulative per-frame texture upload budget & incremental smoothing (`draw.rs`, `lib.rs`):**
   Tracked cumulative per-frame `heap_textures` microseconds (`SPENT_US`) across non-early/non-bake
-  passes and added opt-in `VICTORY_TEXTURE_SMOOTH_MS=<ms>` (`texture_stage_budget`) to cap 3D
-  gameplay upload bursts (`recent_draws >= 256`) without slowing loading screens (`< 256` draws).
+  passes and added opt-in `VICTORY_TEXTURE_SMOOTH_MS=<ms>` (`texture_stage_budget`) that always
+  preserves `3×` room-entry backlog catchup (`due_len >= 1024`) while smoothing incremental 3D
+  streaming (`due_len < 1024`, `recent_draws >= 256`).
+- **Live verification on i7-12700KF + RTX 4070 12 GB (2 runs, ~17.5 min total, 0 crashes/device
+  losses):** 3D world long frames fell from **407.8–472.8 ms** to **269.2–304.5 ms (-25% to -43%)**,
+  `remapping` lock acquisitions dropped **-80%** (`662–773 -> 133–137` calls/frame), and usual 3D
+  world frames improved from **117.8–125.2 ms** (`submit 94.6–101.7 ms`) to **102.6–103.1 ms**
+  (`submit 81.4–82.6 ms`). `[INCERTEZA: intermittent black/colored-dot NPC face artifacts were still
+  observed across launches — matching upstream's known intermittent face issue, VRAM pressure
+  (5,865 passes without room), and VICTORY_PAGE_WRITES=guards leaving 11,620 placed slots
+  un-reuploaded; Round 3 isolation check with the 64-page back-to-back hardening remains optional.]`
 - **Added 6 Phase 3 tests (4 unit tests across `victory-hle` / `victory-gpu` + 2 integration tests
   in `tests/phase3_streaming_and_xmem.rs`, workspace total: 624 passed, 0 failed, 12 ignored)** and
-  documented architecture and switches in `plans/documentacao/otimizacao-streaming-xmem.md`.
-  `[INCERTEZA: live gameplay A/B verification of RemapMs/DiskMs/TexMs reductions and face rendering
-  under VICTORY_REMAP_COALESCE=alt + VICTORY_TEXTURE_SMOOTH_MS=24 is pending user run.]`
+  documented architecture, live A/B metrics, and switches in
+  `plans/documentacao/otimizacao-streaming-xmem.md`.
 
 ### Newest (2026-11-25, night UTC)
 
