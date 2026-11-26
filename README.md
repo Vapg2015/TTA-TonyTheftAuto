@@ -64,6 +64,37 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   builds (`resource.rs`, `fpsbox.rs`, `draw.rs`, `pipeline/library.rs`, `queue.rs`, `shadow.rs`,
   `watch.rs`, `indirect.rs`).
 
+### Phase 1 — GPU Lifetime Stability & 12 GB VRAM Management (2026-11-25)
+
+- **Multi-queue safe resource retirement (`host.rs`, `queue2.rs`, `tiles.rs`, `shadow.rs`):**
+  Upgraded `RETIRED` to track watermarks `(direct_started, up_sent, down_sent)` across the direct
+  queue and both `queue2` copy lanes via `can_bury()` (avoiding premature frees without starving
+  under sustained copy traffic), drained deferred retirements at the start of `sweep()`, and moved
+  empty pool `ID3D12Heap` drops (`tiles::give_back`) and evicted `Arc<Shadow>` drops
+  (`shadow::exact`) onto `host::retire()`.
+- **Retained `Arc<HostTexture>` in descriptor slots, command-list barriers, render targets, and
+  presents (`descriptor/host.rs`, `list.rs`, `draw.rs`, `host.rs`, `texture.rs`, `queue.rs`,
+  `resource.rs`):**
+  Introduced `KeptResource` so shader-visible descriptor slots retain `Arc<HostTexture>` (keeping
+  tiled backing heaps alive after early title `Release`), added `HostList::keep_texture()` for UAV
+  barriers and `OMSetRenderTargets`, kept `texture`/`back` in `Host::present_now()`, eliminated
+  unguarded `&'a ID3D12Resource` TOCTOU lookups in production code (gating `host_resource()` /
+  `twin_resource()` to `#[cfg(test)]`), and prevented `E_INVALIDARG` on `Close()` by skipping
+  illegal D3D12 aliasing barriers targeting committed host textures.
+- **Hardened `VICTORY_TEXTURE_BACK=1` (`texback.rs`, `resource.rs`) & 12 GB VRAM accounting
+  (`resource.rs`, `shadow.rs`):**
+  Validated `GetCopyableFootprints` sentinels (`0`, `u64::MAX`), mip/slice bounds, 2D non-MSAA
+  constraints, and excluded depth-stencil textures from `texback`; fixed `let_go_idle()` to verify
+  `twin.is_none()`, account real tiled `given_bytes()`, and check `card.staging`/`card.before` COM
+  refcounts in `shadow::let_go_idle()`.
+- **Eliminated intermittent parallel-test `0xc0000005` teardown crash (`queue2.rs`):**
+  Replaced `Box::leak` in `queue2::tests::Warp` with explicit clock-thread shutdown (`Second::stop`)
+  and `Drop for Warp` (5/5 consecutive parallel runs of `victory-gpu --lib` passed).
+- **Added 12 stability tests (7 unit tests in `victory-gpu` + 5 integration tests in
+  `tests/phase1_gpu_stability.rs`)** and documented details in
+  `plans/documentacao/estabilidade-vram-e-retire.md`. `[INCERTEZA: long-session runtime
+  confirmation for Runs 276/277 remains pending until the game dump is available.]`
+
 ### Newest (2026-11-25, night UTC)
 
 **Small buffers into the card's memory: about 18 ms of card time a frame gone, 5 ms of frame so far.**

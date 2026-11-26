@@ -154,7 +154,7 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     }
     // SAFETY: the plane lists `count` resources.
     let resource = unsafe { *plane.resources };
-    let Some(texture) = crate::resource::host_resource(resource) else {
+    let Some(copy) = crate::resource::host_copy(resource) else {
         return false;
     };
     // The state the lists recorded so far leave the texture in: what our
@@ -162,7 +162,7 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     const COPY_SOURCE: u32 = 0x800;
     let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
     crate::resource::host_transition(resource, state);
-    let texture = texture.clone();
+    let texture = copy.texture.clone();
     let sent = hold(this, || {
         PRESENTS_HELD.fetch_add(1, Ordering::Relaxed);
         Held::Present(texture, state, frame)
@@ -1398,13 +1398,13 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
         && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
+        && let Some(copy) = crate::resource::host_copy(resource)
         && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
+        let shown = host.present(&copy.texture, state, frame);
         crate::resource::host_transition(resource, state);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, state, shown);

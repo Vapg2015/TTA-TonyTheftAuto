@@ -302,9 +302,9 @@ pub(crate) fn stands_in(this: This) -> bool {
     }
     let own = pc_format(resource(this).desc.format);
     target_format(own) != own
-        && host_resource(this)
-            // SAFETY: a live resource.
-            .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+        && host_copy(this)
+            // SAFETY: a live resource kept alive by the `Arc<HostTexture>`.
+            .is_some_and(|host| unsafe { host.texture.GetDesc() }.Format.0 as u32 == target_format(own))
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -389,7 +389,7 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 }
 
 /// The twin's texture, for the unordered access views of `this`.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -404,7 +404,7 @@ pub(crate) fn twin_resource<'a>(
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -616,10 +616,10 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// the host copy is typed.
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
-    let host = host_resource(this)?;
+    let host = host_copy(this)?;
     let own = pc_format(resource(this).desc.format);
-    // SAFETY: a live resource.
-    let format = unsafe { host.GetDesc() }.Format.0 as u32;
+    // SAFETY: a live resource kept alive by `host`.
+    let format = unsafe { host.texture.GetDesc() }.Format.0 as u32;
     // A stand-in target is typed.
     (format != own && format != target_format(own)).then_some(own)
 }
@@ -1394,15 +1394,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn host_made<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+pub(crate) fn host_made(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
-    // SAFETY: as in `host_resource`.
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    hosted(this, false).map(|made| made.0)
 }
 
 /// Whether more host copies of textures the title fills may be made for
@@ -1424,7 +1420,7 @@ pub(crate) fn room() -> bool {
     });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
-    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    let filled = KINDS[1].load(Relaxed).saturating_add(crate::tiles::given_total());
     if let Some(limit) = limit {
         return filled < limit;
     }
@@ -1437,7 +1433,9 @@ pub(crate) fn room() -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used + crate::shadow::card_room_kept() + targets_room_kept() < budget / 100 * room_percent()
+            used.saturating_add(crate::shadow::card_room_kept())
+                .saturating_add(targets_room_kept())
+                < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1773,8 +1771,9 @@ pub(crate) fn let_go_idle() {
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+            let idle = made.as_ref().is_some_and(|(host, twin)| {
+                twin.is_none()
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -1788,11 +1787,12 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            let freed = host.tiled.as_ref().map_or(host.bytes, |t| t.given_bytes());
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            KINDS[3].fetch_add(freed, Relaxed);
             went += 1;
-            bytes += host.bytes;
+            bytes += freed;
             if first.is_none() {
                 first = Some(at);
             }
@@ -2011,7 +2011,7 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -2567,7 +2567,8 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     }
     let r = resource(this);
     const TEXTURE_2D: u32 = 3;
-    (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1)
+    const DEPTH: u32 = 2;
+    (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1 && r.desc.flags & DEPTH == 0)
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
@@ -4022,5 +4023,217 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn aliasing_and_uav_barriers_keep_host_texture_alive_until_list_reset() {
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        let mut uav_tex = texture(16, 16, 28, 1);
+        uav_tex.flags = 4; // ALLOW_UNORDERED_ACCESS
+        let (mut image_a, mut image_b) = (null, null);
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &uav_tex, 0, null.cast(), iid, &mut image_a),
+            S_OK
+        );
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &uav_tex, 0, null.cast(), iid, &mut image_b),
+            S_OK
+        );
+        let copy_a = host_copy(image_a).expect("host texture A created");
+        let copy_b = host_copy(image_b).expect("host texture B created");
+        assert_eq!(std::sync::Arc::strong_count(&copy_a), 2);
+        assert_eq!(std::sync::Arc::strong_count(&copy_b), 2);
+
+        let allocator_iid = guid(
+            0x6102dee4,
+            0xaf59,
+            0x4b09,
+            [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
+        );
+        let list_iid = guid(
+            0x5b160d0f,
+            0xac1b,
+            0x4185,
+            [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
+        );
+        let (mut allocator, mut list) = (null, null);
+        assert_eq!(
+            crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator),
+            S_OK
+        );
+        assert_eq!(
+            crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list),
+            S_OK
+        );
+
+        #[repr(C)]
+        struct RawBarrier {
+            kind: u32,
+            flags: u32,
+            first: This,
+            second: u64,
+            last: u64,
+        }
+        let barriers = [
+            // Aliasing barrier naming committed host textures must be skipped
+            // (D3D12 rejects committed resources in aliasing barriers on Close).
+            RawBarrier {
+                kind: 1,
+                flags: 0,
+                first: image_a,
+                second: image_b as u64,
+                last: 0,
+            },
+            // Wildcard aliasing barrier (NULL, NULL) is legal in D3D12.
+            RawBarrier {
+                kind: 1,
+                flags: 0,
+                first: null,
+                second: 0,
+                last: 0,
+            },
+            // Transition barrier referencing B (COMMON -> UNORDERED_ACCESS).
+            RawBarrier {
+                kind: 0,
+                flags: 0,
+                first: image_b,
+                second: 0xffff_ffff,
+                last: 8, // UNORDERED_ACCESS
+            },
+            // UAV barrier referencing A.
+            RawBarrier {
+                kind: 2,
+                flags: 0,
+                first: image_a,
+                second: 0,
+                last: 0,
+            },
+        ];
+        type RecordBarrier = extern "system" fn(This, u32, *const RawBarrier) -> u32;
+        slot::<RecordBarrier>(list, 0xd0)(list, barriers.len() as u32, barriers.as_ptr());
+
+        assert!(
+            std::sync::Arc::strong_count(&copy_a) >= 3,
+            "UAV barrier must retain Arc<HostTexture> on the command list"
+        );
+        assert!(
+            std::sync::Arc::strong_count(&copy_b) >= 3,
+            "transition barrier must retain Arc<HostTexture> on the command list"
+        );
+
+        let weak_a = std::sync::Arc::downgrade(&copy_a);
+        let weak_b = std::sync::Arc::downgrade(&copy_b);
+        drop(copy_a);
+        drop(copy_b);
+
+        // Title releases both resources while the list has not yet been reset.
+        assert_eq!(slot::<Release>(image_a, 0x10)(image_a), 0);
+        assert_eq!(slot::<Release>(image_b, 0x10)(image_b), 0);
+        assert!(
+            weak_a.upgrade().is_some(),
+            "host texture A must outlive title Release while held by recorded barriers"
+        );
+        assert!(
+            weak_b.upgrade().is_some(),
+            "host texture B must outlive title Release while held by recorded barriers"
+        );
+
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+        assert_eq!(
+            slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50)(
+                list, allocator, null
+            ),
+            S_OK
+        );
+        assert_eq!(slot::<Release>(list, 0x10)(list), 0);
+        assert_eq!(slot::<Release>(allocator, 0x10)(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn descriptor_slot_keeps_host_texture_arc_alive_after_resource_release() {
+        let Some(heap) = crate::descriptor::host::HostHeap::new(false, 4) else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        let mut image = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &texture(16, 16, 28, 1),
+                0,
+                null.cast(),
+                iid,
+                &mut image
+            ),
+            S_OK
+        );
+        let copy = host_copy(image).expect("host texture created");
+        assert_eq!(std::sync::Arc::strong_count(&copy), 2);
+        let before_refs = crate::host::references(&copy.texture);
+
+        heap.make_at(0, &crate::descriptor::View::Shader(image as usize, None));
+        assert_eq!(
+            std::sync::Arc::strong_count(&copy),
+            3,
+            "HostHeap slot must retain Arc<HostTexture> so tiled heaps cannot drop early"
+        );
+        assert!(
+            crate::host::references(&copy.texture) > before_refs,
+            "HostHeap slot must also retain a COM reference on ID3D12Resource"
+        );
+
+        let weak = std::sync::Arc::downgrade(&copy);
+        drop(copy);
+
+        // Release the title resource while the descriptor slot still views it.
+        assert_eq!(slot::<Release>(image, 0x10)(image), 0);
+        assert!(
+            weak.upgrade().is_some(),
+            "HostTexture must stay alive while shader-visible descriptor slot views it"
+        );
+
+        // Overwrite slot with null view cleanly.
+        heap.make_null(0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn texture_kind_excludes_depth_stencil_textures() {
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+
+        let mut depth_desc = texture(256, 256, 40, 1); // DXGI_FORMAT_D32_FLOAT
+        depth_desc.flags = 2; // ALLOW_DEPTH_STENCIL
+        let mut depth = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &depth_desc, 0, null.cast(), iid, &mut depth),
+            S_OK
+        );
+        assert_eq!(
+            texture_kind(depth),
+            None,
+            "depth-stencil textures must be excluded from texback read-back"
+        );
+
+        let mut uav_desc = texture(256, 256, 41, 1); // DXGI_FORMAT_R32_FLOAT
+        uav_desc.flags = 4; // ALLOW_UNORDERED_ACCESS
+        let mut uav = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &uav_desc, 0, null.cast(), iid, &mut uav),
+            S_OK
+        );
+        assert_eq!(texture_kind(uav), Some((256, 256, 41)));
+
+        assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
+        assert_eq!(slot::<Release>(uav, 0x10)(uav), 0);
     }
 }

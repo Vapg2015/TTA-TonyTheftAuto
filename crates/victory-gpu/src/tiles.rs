@@ -215,25 +215,32 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
 /// the tiles is dropped: nothing on the card reads through its mappings
 /// any more, as for any host texture that is dropped.)
 fn give_back(index: usize, runs: &[(u32, u32)]) {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Some(h)) = pool.get_mut(index) else {
-        return;
-    };
-    h.free.extend_from_slice(runs);
-    h.free.sort_unstable();
-    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
-    for &(from, tiles) in &h.free {
-        match joined.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += tiles,
-            _ => joined.push((from, tiles)),
+    let retired = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(h)) = pool.get_mut(index) else {
+            return;
+        };
+        h.free.extend_from_slice(runs);
+        h.free.sort_unstable();
+        let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
+        for &(from, tiles) in &h.free {
+            match joined.last_mut() {
+                Some(last) if last.0 + last.1 == from => last.1 += tiles,
+                _ => joined.push((from, tiles)),
+            }
         }
-    }
-    h.free = joined;
-    let all_free = h.free_tiles() == HEAP_TILES;
-    if all_free && pool.iter().flatten().count() > 1 {
-        pool[index] = None;
-        STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
-        STATS[8].fetch_add(1, Ordering::Relaxed);
+        h.free = joined;
+        let all_free = h.free_tiles() == HEAP_TILES;
+        if all_free && pool.iter().flatten().count() > 1 {
+            STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            STATS[8].fetch_add(1, Ordering::Relaxed);
+            pool[index].take().map(|h| h.heap)
+        } else {
+            None
+        }
+    };
+    if let Some(heap) = retired {
+        crate::host::retire(heap);
     }
 }
 

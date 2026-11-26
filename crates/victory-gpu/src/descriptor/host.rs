@@ -13,6 +13,33 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// A host resource kept alive by a descriptor slot. For textures, also keeps
+/// the `Arc<HostTexture>` alive so tiled backing heaps (`crate::tiles`) are
+/// never returned while a shader-visible descriptor slot still views the
+/// resource.
+///
+/// Field order matters: `resource` drops before `_texture`, releasing the slot's
+/// COM reference before `HostTexture` (and `Tiled`) can drop.
+#[derive(Clone)]
+struct KeptResource {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    resource: ID3D12Resource,
+    _texture: Option<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+impl KeptResource {
+    fn buffer(resource: ID3D12Resource) -> Self {
+        Self { resource, _texture: None }
+    }
+
+    fn texture(copy: std::sync::Arc<crate::resource::HostTexture>) -> Self {
+        Self {
+            resource: copy.texture.clone(),
+            _texture: Some(copy),
+        }
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -34,7 +61,7 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Mutex<Vec<Option<ID3D12Resource>>>,
+    kept: Mutex<Vec<Option<KeptResource>>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1658,7 +1685,7 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+    fn keep(&self, index: u32, resource: Option<KeptResource>) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
             // A running submission may still read the old resource through
@@ -1694,7 +1721,7 @@ impl HostHeap {
             host.device
                 .CreateShaderResourceView(buffer, Some(&desc), self.cpu(index))
         };
-        self.keep(index, Some(buffer.clone()));
+        self.keep(index, Some(KeptResource::buffer(buffer.clone())));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -1733,7 +1760,7 @@ impl HostHeap {
                 self.cpu(index),
             )
         };
-        self.keep(index, Some(buffer.clone()));
+        self.keep(index, Some(KeptResource::buffer(buffer.clone())));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -2020,7 +2047,7 @@ impl HostHeap {
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.get(index as usize)?.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        Some(windows::core::Interface::as_raw(&shown.resource) == windows::core::Interface::as_raw(buffer))
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -2223,7 +2250,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 }
 
 /// The host resource a slot made by [`make`] views, if any.
-type Kept = Option<ID3D12Resource>;
+type Kept = Option<KeptResource>;
 
 /// Whether the pass over records copied in as bytes also mirrors slots
 /// that draws read through tables lately (`VICTORY_HEAP_SYNC_TABLES=1`;
@@ -2468,7 +2495,7 @@ fn buffer_srv(
         host.device
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(KeptResource::buffer(shadow.buffer.clone())))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -2567,7 +2594,7 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(KeptResource::buffer(shadow.buffer.clone())))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -2723,11 +2750,12 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
-            Some(Some(shadow.buffer.clone()))
+            Some(Some(KeptResource::buffer(shadow.buffer.clone())))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            if let Some(texture) = crate::resource::host_resource(resource) {
+            if let Some(copy) = crate::resource::host_copy(resource) {
+                let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
                 // pad, then first level, levels, plane): each distinct one
@@ -2790,7 +2818,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some(Some(KeptResource::texture(copy)))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -2801,7 +2829,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at)
@@ -2825,21 +2853,23 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
-            let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+            let twin_copy = crate::resource::twin(resource).and_then(|twin| {
+                if let Some(view) = twin_uav(&twin.colour.texture, desc.as_ref()) {
+                    return Some((twin.colour.clone(), view));
+                }
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
-                .or_else(|| {
-                    let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
-                });
-            let texture = match twin {
-                Some((twin, view)) => {
+                let plane = twin.plane.as_ref()?;
+                Some((plane.clone(), twin_uav(&plane.texture, desc.as_ref())?))
+            });
+            let copy = match twin_copy {
+                Some((twin_host, view)) => {
                     desc = Some(view);
-                    twin
+                    twin_host
                 }
-                None => texture,
+                None => copy,
             };
+            let texture = &copy.texture;
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
@@ -2852,7 +2882,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some(Some(KeptResource::texture(copy)))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.

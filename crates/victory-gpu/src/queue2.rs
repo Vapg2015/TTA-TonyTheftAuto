@@ -143,6 +143,8 @@ pub(crate) struct Lane {
     queue: ID3D12CommandQueue,
     /// Signalled on `queue` behind each job with the job's number.
     fence: ID3D12Fence,
+    /// Last job number signalled on `queue`, for lock-free retirement checks.
+    sent: AtomicU64,
     state: Mutex<LaneState>,
     pub(crate) stats: LaneStats,
 }
@@ -181,6 +183,7 @@ impl Lane {
                 device: device.clone(),
                 queue,
                 fence,
+                sent: AtomicU64::new(0),
                 state: Mutex::new(LaneState {
                     sent: 0,
                     spare: Vec::new(),
@@ -193,12 +196,18 @@ impl Lane {
 
     /// Starts the lane's clock: a thread that waits for each job in turn
     /// and adds up how long the lane had one ([`LaneStats::busy_us`]).
-    fn clocked(&'static self, name: &str) {
+    fn clocked(&'static self, name: &str) -> Option<std::thread::JoinHandle<()>> {
         let (tx, rx) = channel();
         let started = std::thread::Builder::new().name(format!("victory-queue2-{name}")).spawn(move || self.watch(&rx));
         match started {
-            Ok(_) => lock(&self.state).clock = Some(tx),
-            Err(e) => tracing::warn!(error = %e, "no thread for a copy queue's clock: its milliseconds stay 0"),
+            Ok(handle) => {
+                lock(&self.state).clock = Some(tx);
+                Some(handle)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread for a copy queue's clock: its milliseconds stay 0");
+                None
+            }
         }
     }
 
@@ -267,6 +276,7 @@ impl Lane {
             state.sent += 1;
             let job = state.sent;
             self.queue.Signal(&self.fence, job)?;
+            self.sent.store(job, Ordering::Release);
             state.spare.push((job, list));
             if let Some(clock) = &state.clock {
                 let _ = clock.send((job, Instant::now()));
@@ -277,10 +287,20 @@ impl Lane {
         }
     }
 
+    /// Last job number signalled on this lane.
+    pub(crate) fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Acquire)
+    }
+
+    /// Last job number the GPU has completed on this lane.
+    pub(crate) fn completed(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     /// Whether the card has run `job`.
     pub(crate) fn done(&self, job: u64) -> bool {
-        // SAFETY: a plain query.
-        unsafe { self.fence.GetCompletedValue() >= job }
+        self.completed() >= job
     }
 
     /// Waits on this thread, with its `event`, until the card has run
@@ -323,6 +343,9 @@ pub(crate) struct Second {
     /// lane, those of them at which it stood, and for how many
     /// microseconds.
     pub(crate) held: [AtomicU64; 3],
+    /// Clock thread join handles for clean test teardown.
+    #[cfg(test)]
+    clocks: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 // SAFETY: fences (free-threaded) and lanes.
@@ -346,6 +369,8 @@ impl Second {
                 reached: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 holds: Mutex::new((0, None)),
                 held: [const { AtomicU64::new(0) }; 3],
+                #[cfg(test)]
+                clocks: Mutex::new(Vec::new()),
             })
         }
     }
@@ -353,12 +378,38 @@ impl Second {
     /// Starts the clocks: the lanes' and the one that times the direct
     /// queue's waits ([`Second::held`]).
     pub(crate) fn clocked(&'static self) {
-        self.down.clocked("down");
-        self.up.clocked("up");
+        let down = self.down.clocked("down");
+        let up = self.up.clocked("up");
         let (tx, rx) = channel();
-        match std::thread::Builder::new().name("victory-queue2-holds".into()).spawn(move || self.watch_holds(&rx)) {
-            Ok(_) => lock(&self.holds).1 = Some(tx),
-            Err(e) => tracing::warn!(error = %e, "no thread to time the direct queue's waits for the copy queue: they stay 0"),
+        let holds = match std::thread::Builder::new().name("victory-queue2-holds".into()).spawn(move || self.watch_holds(&rx)) {
+            Ok(handle) => {
+                lock(&self.holds).1 = Some(tx);
+                Some(handle)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread to time the direct queue's waits for the copy queue: they stay 0");
+                None
+            }
+        };
+        #[cfg(test)]
+        {
+            let mut threads = lock(&self.clocks);
+            threads.extend(down.into_iter().chain(up).chain(holds));
+        }
+        #[cfg(not(test))]
+        let _ = (down, up, holds);
+    }
+
+    /// Closes the clock channels and joins all clock threads so test teardown
+    /// never leaves background threads touching D3D12 fences during exit.
+    #[cfg(test)]
+    fn stop(&self) {
+        lock(&self.down.state).clock = None;
+        lock(&self.up.state).clock = None;
+        lock(&self.holds).1 = None;
+        let threads = std::mem::take(&mut *lock(&self.clocks));
+        for thread in threads {
+            let _ = thread.join();
         }
     }
 
@@ -505,11 +556,36 @@ impl Second {
     }
 }
 
+static SECOND: OnceLock<Option<Second>> = OnceLock::new();
+
+/// Current `(up, down)` copy-queue sent job watermarks, without initializing
+/// copy queues if they are off or not yet created.
+pub(crate) fn sent_marks() -> (u64, u64) {
+    if bits() == 0 {
+        return (0, 0);
+    }
+    match SECOND.get().and_then(Option::as_ref) {
+        Some(second) => (second.up.sent(), second.down.sent()),
+        None => (0, 0),
+    }
+}
+
+/// Current `(up, down)` copy-queue completed job watermarks, without
+/// initializing copy queues if they are off or not yet created.
+pub(crate) fn completed_marks() -> (u64, u64) {
+    if bits() == 0 {
+        return (0, 0);
+    }
+    match SECOND.get().and_then(Option::as_ref) {
+        Some(second) => (second.up.completed(), second.down.completed()),
+        None => (0, 0),
+    }
+}
+
 /// The copy queues, made at the first ask if [`bits`] says so; `None` when
 /// the switch is off or they could not be made (everything then goes
 /// through the direct queue, as before).
 pub(crate) fn second() -> Option<&'static Second> {
-    static SECOND: OnceLock<Option<Second>> = OnceLock::new();
     static CLOCKS: std::sync::Once = std::sync::Once::new();
     if bits() == 0 {
         return None;
@@ -638,14 +714,43 @@ void main() {
         fence: ID3D12Fence,
         submitted: u64,
         event: HANDLE,
-        second: &'static Second,
+        second: *mut Second,
         root: ID3D12RootSignature,
         pso: ID3D12PipelineState,
         /// Direct lists sent and not waited for yet.
         flown: Vec<CopyList>,
     }
 
+    impl Drop for Warp {
+        fn drop(&mut self) {
+            // Drain queues without panicking, stop and join all clock threads,
+            // then release `Second` and the Win32 event before dropping `device`.
+            // SAFETY: `self.fence`, `self.event` and `self.second` are owned by `self`.
+            unsafe {
+                if self.fence.GetCompletedValue() < self.submitted
+                    && self.fence.SetEventOnCompletion(self.submitted, self.event).is_ok()
+                {
+                    WaitForSingleObject(self.event, 5_000);
+                }
+                let second = &*self.second;
+                for lane in [&second.down, &second.up] {
+                    let last = lane.sent();
+                    let _ = lane.wait(last, self.event);
+                }
+                second.stop();
+                drop(Box::from_raw(self.second));
+                let _ = windows::Win32::Foundation::CloseHandle(self.event);
+            }
+        }
+    }
+
     impl Warp {
+        fn second(&self) -> &Second {
+            // SAFETY: valid for the lifetime of `self`, reclaimed only in `Drop`
+            // after all clock threads have been joined.
+            unsafe { &*self.second }
+        }
+
         fn new(bits: u32) -> Option<Warp> {
             // SAFETY: plain DXGI and D3D12 set-up on the software adapter.
             unsafe {
@@ -666,10 +771,10 @@ void main() {
                     .ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                // The clocks' threads live as long as the process: the
-                // queues of a test are kept for them.
-                let second: &'static Second = Box::leak(Box::new(Second::new(&device, bits).expect("copy queues on WARP")));
-                second.clocked();
+                // Clock threads borrow `Second` until `Drop for Warp` calls
+                // `Second::stop()` and joins every thread before freeing it.
+                let second: *mut Second = Box::into_raw(Box::new(Second::new(&device, bits).expect("copy queues on WARP")));
+                (&*second).clocked();
                 let mut code: Option<ID3DBlob> = None;
                 D3DCompile(
                     SLOW_STORE.as_ptr().cast(),
@@ -798,7 +903,7 @@ void main() {
                 self.fence.SetEventOnCompletion(self.submitted, self.event).expect("a wait");
                 WaitForSingleObject(self.event, INFINITE);
             }
-            for lane in [&self.second.down, &self.second.up] {
+            for lane in [&self.second().down, &self.second().up] {
                 let last = lock(&lane.state).sent;
                 lane.wait(last, self.event).expect("a wait");
             }
@@ -838,16 +943,18 @@ void main() {
                 behind = warp.store(&card, (i * 163 % DWORDS as u32) * 4, round * 1000 + i, 20_000);
             }
             // Through the lane, behind the writes' fence; no wait of ours.
-            let second = warp.second;
-            let list = second.down.list().expect("a copy list");
-            // SAFETY: an open copy list; live buffers.
-            unsafe { list.1.CopyBufferRegion(&down_lane, 0, &card, 0, bytes) };
-            let job = second.down.send(list, &[(&warp.fence, behind)], bytes).expect("the fetch is sent");
+            let job = {
+                let second = warp.second();
+                let list = second.down.list().expect("a copy list");
+                // SAFETY: an open copy list; live buffers.
+                unsafe { list.1.CopyBufferRegion(&down_lane, 0, &card, 0, bytes) };
+                second.down.send(list, &[(&warp.fence, behind)], bytes).expect("the fetch is sent")
+            };
             // And through the direct queue, as before.
             // SAFETY: an open list; live buffers.
             warp.fly(|list| unsafe { list.CopyBufferRegion(&down_direct, 0, &card, 0, bytes) });
-            second.down.wait(job, warp.event).expect("the fetch is waited for");
-            assert!(second.down.done(job));
+            warp.second().down.wait(job, warp.event).expect("the fetch is waited for");
+            assert!(warp.second().down.done(job));
             warp.land();
             let (direct, lane) = (dwords(direct_data, 0, DWORDS), dwords(lane_data, 0, DWORDS));
             assert_eq!(direct, lane, "round {round}: the two ways brought different bytes");
@@ -855,7 +962,7 @@ void main() {
                 assert_eq!(lane[(i * 163 % DWORDS as u32) as usize], round * 1000 + i, "round {round}, write {i}");
             }
         }
-        assert_eq!(warp.second.down.stats.jobs.load(Ordering::Relaxed), 3);
+        assert_eq!(warp.second().down.stats.jobs.load(Ordering::Relaxed), 3);
     }
 
     /// Ordering under the fences, nothing waited for on the CPU: write k
@@ -872,9 +979,9 @@ void main() {
         let bytes = (N * 4) as u64;
         let (card, _) = warp.buffer(64 << 10, false);
         let (down, data) = warp.buffer(bytes * N as u64, true);
-        let second = warp.second;
         for k in 0..N {
             let behind = warp.store(&card, (k * 4) as u32, 0xA000 + k as u32, 60_000);
+            let second = warp.second();
             let list = second.down.list().expect("a copy list");
             // SAFETY: an open copy list; live buffers; the slot is inside.
             unsafe { list.1.CopyBufferRegion(&down, k as u64 * bytes, &card, 0, bytes) };
@@ -913,7 +1020,6 @@ void main() {
         let (other, _) = warp.buffer(64 << 10, false);
         // What each read brings: the first dword of every part.
         let (down, data) = warp.buffer((N * N * 4) as u64, true);
-        let second = warp.second;
         for k in 0..N {
             // The title's bytes of part k (the CPU's side of the copy).
             for i in 0..(PART as usize / 4) {
@@ -922,12 +1028,15 @@ void main() {
                 unsafe { staged.cast::<u32>().add(k * (PART as usize / 4) + i).write_volatile(0xB000 + k as u32) };
             }
             let slow = warp.store(&other, 0, k as u32, 80_000);
-            let list = second.up.list().expect("a copy list");
-            // SAFETY: an open copy list; live buffers.
-            unsafe { list.1.CopyBufferRegion(&cards[k], 0, &staging, k as u64 * PART, PART) };
-            let job = second.up.send(list, &[(&warp.fence, slow)], PART).expect("the bytes are sent up");
-            second.hold(&warp.direct, job).expect("the direct queue waits");
-            second.sent_up(&warp.direct, k as u64 + 1);
+            {
+                let second = warp.second();
+                let list = second.up.list().expect("a copy list");
+                // SAFETY: an open copy list; live buffers.
+                unsafe { list.1.CopyBufferRegion(&cards[k], 0, &staging, k as u64 * PART, PART) };
+                let job = second.up.send(list, &[(&warp.fence, slow)], PART).expect("the bytes are sent up");
+                second.hold(&warp.direct, job).expect("the direct queue waits");
+                second.sent_up(&warp.direct, k as u64 + 1);
+            }
             // SAFETY: an open list; live buffers; the slots are inside.
             warp.fly(|list| unsafe {
                 for (part, card) in cards.iter().enumerate().take(k + 1) {
@@ -936,6 +1045,7 @@ void main() {
             });
         }
         warp.land();
+        let second = warp.second();
         assert_eq!(second.order_done(), N as u64);
         for k in 0..N {
             let read = dwords(data, k * N, N);
@@ -966,7 +1076,6 @@ void main() {
         let (card, _) = warp.buffer(64 << 10, false);
         let (down, data) = warp.buffer((N * 4) as u64, true);
         let (down_lane, lane_data) = warp.buffer((N * 4) as u64, true);
-        let second = warp.second;
         let mut landings = Vec::new();
         for k in 0..N {
             let at = (k * 256) as u64;
@@ -977,21 +1086,28 @@ void main() {
             warp.store(&card, at as u32, 0xDEAD_0000 + k as u32, 80_000);
             // SAFETY: a plain query.
             let completed = unsafe { warp.fence.GetCompletedValue() };
-            let landing = second.landing(4, completed, warp.submitted + 1).expect("a landing buffer");
-            let list = second.up.list().expect("a copy list");
-            // SAFETY: an open copy list; live buffers.
-            unsafe { list.1.CopyBufferRegion(&landing, 0, &staging, at, 4) };
-            let job = second.up.send(list, &[], 4).expect("the bytes are sent up");
-            second.hold(&warp.direct, job).expect("the direct queue waits");
+            let landing = {
+                let second = warp.second();
+                let landing = second.landing(4, completed, warp.submitted + 1).expect("a landing buffer");
+                let list = second.up.list().expect("a copy list");
+                // SAFETY: an open copy list; live buffers.
+                unsafe { list.1.CopyBufferRegion(&landing, 0, &staging, at, 4) };
+                let job = second.up.send(list, &[], 4).expect("the bytes are sent up");
+                second.hold(&warp.direct, job).expect("the direct queue waits");
+                landing
+            };
             // SAFETY: an open list; live buffers.
             let read = warp.fly(|list| unsafe {
                 list.CopyBufferRegion(&card, at, &landing, 0, 4);
                 list.CopyBufferRegion(&down, (k * 4) as u64, &card, at, 4);
             });
-            let list = second.down.list().expect("a copy list");
-            // SAFETY: an open copy list; live buffers.
-            unsafe { list.1.CopyBufferRegion(&down_lane, (k * 4) as u64, &card, at, 4) };
-            second.down.send(list, &[(&warp.fence, read)], 4).expect("the fetch is sent");
+            {
+                let second = warp.second();
+                let list = second.down.list().expect("a copy list");
+                // SAFETY: an open copy list; live buffers.
+                unsafe { list.1.CopyBufferRegion(&down_lane, (k * 4) as u64, &card, at, 4) };
+                second.down.send(list, &[(&warp.fence, read)], 4).expect("the fetch is sent");
+            }
             landings.push(landing.as_raw() as usize);
         }
         warp.land();
@@ -1004,6 +1120,7 @@ void main() {
         landings.dedup();
         assert!(!landings.is_empty() && landings.len() <= N);
         // Everything has run: the next ask takes one of them, makes none.
+        let second = warp.second();
         let alive = second.landing[0].load(Ordering::Relaxed);
         // SAFETY: a plain query.
         let completed = unsafe { warp.fence.GetCompletedValue() };
@@ -1021,27 +1138,68 @@ void main() {
         };
         let (card, _) = warp.buffer(64 << 10, false);
         let (down, _) = warp.buffer(64 << 10, true);
-        let second = warp.second;
         // A job that cannot run yet: it waits for a fence value the direct
         // queue reaches only after a slow store.
         let behind = warp.store(&card, 0, 1, 400_000);
-        let first = second.down.list().expect("a copy list");
-        let first_list = first.1.as_raw();
-        // SAFETY: an open copy list; live buffers.
-        unsafe { first.1.CopyBufferRegion(&down, 0, &card, 0, 64) };
-        let job = second.down.send(first, &[(&warp.fence, behind)], 64).expect("sent");
-        if !second.down.done(job) {
-            // Still in the air: the next list is another one.
-            let next = second.down.list().expect("a copy list");
-            assert_ne!(next.1.as_raw(), first_list, "a list was reset while its job had not run");
-            second.down.send(next, &[], 0).expect("sent");
+        {
+            let second = warp.second();
+            let first = second.down.list().expect("a copy list");
+            let first_list = first.1.as_raw();
+            // SAFETY: an open copy list; live buffers.
+            unsafe { first.1.CopyBufferRegion(&down, 0, &card, 0, 64) };
+            let job = second.down.send(first, &[(&warp.fence, behind)], 64).expect("sent");
+            if !second.down.done(job) {
+                // Still in the air: the next list is another one.
+                let next = second.down.list().expect("a copy list");
+                assert_ne!(next.1.as_raw(), first_list, "a list was reset while its job had not run");
+                second.down.send(next, &[], 0).expect("sent");
+            }
         }
         warp.land();
         // Everything has run: a list of before comes back.
-        let again = second.down.list().expect("a copy list");
-        let spare_left = lock(&second.down.state).spare.len();
-        assert!(spare_left <= 1, "lists that have run are taken before new ones are made");
-        second.down.send(again, &[], 0).expect("sent");
+        {
+            let second = warp.second();
+            let again = second.down.list().expect("a copy list");
+            let spare_left = lock(&second.down.state).spare.len();
+            assert!(spare_left <= 1, "lists that have run are taken before new ones are made");
+            second.down.send(again, &[], 0).expect("sent");
+        }
         warp.land();
+    }
+
+    /// Lane watermarks (`sent` / `completed`) advance on submission and catch up
+    /// when GPU work finishes, matching the contract used by `host::retire`.
+    #[test]
+    fn warp_lane_watermarks_advance_on_send_and_complete() {
+        let Some(mut warp) = Warp::new(3) else {
+            return;
+        };
+        let (card, _) = warp.buffer(64 << 10, false);
+        let (down, _) = warp.buffer(64 << 10, true);
+        let (staging, _) = warp.buffer(64 << 10, true);
+        assert_eq!(warp.second().up.sent(), 0);
+        assert_eq!(warp.second().down.sent(), 0);
+
+        let up_job = {
+            let second = warp.second();
+            let list = second.up.list().expect("up copy list");
+            // SAFETY: open copy list and live buffers.
+            unsafe { list.1.CopyBufferRegion(&card, 0, &staging, 0, 256) };
+            second.up.send(list, &[], 256).expect("up job sent")
+        };
+        assert_eq!(warp.second().up.sent(), up_job);
+
+        let down_job = {
+            let second = warp.second();
+            let list = second.down.list().expect("down copy list");
+            // SAFETY: open copy list and live buffers.
+            unsafe { list.1.CopyBufferRegion(&down, 0, &card, 0, 256) };
+            second.down.send(list, &[], 256).expect("down job sent")
+        };
+        assert_eq!(warp.second().down.sent(), down_job);
+
+        warp.land();
+        assert!(warp.second().up.completed() >= up_job);
+        assert!(warp.second().down.completed() >= down_job);
     }
 }

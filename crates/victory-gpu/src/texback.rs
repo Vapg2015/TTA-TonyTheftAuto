@@ -141,6 +141,39 @@ impl Back {
     }
 }
 
+/// Validates the copyable footprints returned by `GetCopyableFootprints` and
+/// returns the minimum read-back buffer size covering every pitched slice.
+/// Rejects D3D12 failure sentinels (`0` or `u64::MAX`), mismatched counts,
+/// zero-sized footprints, and arithmetic overflow before any GPU copy is recorded.
+pub(crate) fn validate_footprints(
+    mut total: u64,
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    rows: &[u32],
+) -> Option<u64> {
+    if total == 0 || total == u64::MAX || footprints.is_empty() || footprints.len() != rows.len() {
+        return None;
+    }
+    // The last footprint's advertised extent can omit row-end padding.
+    // The tiler reads a pitched slice, so the mapped buffer must include it.
+    for (footprint, &row_count) in footprints.iter().zip(rows) {
+        let format = footprint.Footprint;
+        if row_count == 0
+            || format.RowPitch == 0
+            || format.Width == 0
+            || format.Height == 0
+            || format.Depth == 0
+        {
+            return None;
+        }
+        let pitched = u64::from(format.RowPitch)
+            .checked_mul(u64::from(row_count))?
+            .checked_mul(u64::from(format.Depth))?;
+        let end = footprint.Offset.checked_add(pitched)?;
+        total = total.max(end);
+    }
+    (total > 0 && total != u64::MAX).then_some(total)
+}
+
 /// Records a host copy from a texture already in COPY_SOURCE.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option<Back> {
     if !target.ticket.valid.load(Ordering::Acquire) {
@@ -150,8 +183,20 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     let texture = &target.copy.texture;
     // SAFETY: a live texture kept through the command list's state tracking.
     let desc = unsafe { texture.GetDesc() };
+    // Only single-sample 2D non-depth textures match the subresource count and
+    // CopyTextureRegion layout used below.
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count > 1
+        || desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+    {
+        return None;
+    }
     let mips = u32::from(desc.MipLevels.max(1));
-    let subresources = mips * u32::from(desc.DepthOrArraySize.max(1));
+    let slices = u32::from(desc.DepthOrArraySize.max(1));
+    if mips as usize > target.layout.mips.len() || slices > target.layout.slices {
+        return None;
+    }
+    let subresources = mips.checked_mul(slices)?;
     let n = subresources as usize;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
     let mut rows = vec![0u32; n];
@@ -169,15 +214,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             Some(&mut total),
         )
     };
-    // The last footprint's advertised extent can omit row-end padding.
-    // The tiler reads a pitched slice, so the mapped buffer must include it.
-    for (footprint, &rows) in footprints.iter().zip(&rows) {
-        let format = footprint.Footprint;
-        let pitched = u64::from(format.RowPitch)
-            .checked_mul(u64::from(rows))?
-            .checked_mul(u64::from(format.Depth))?;
-        total = total.max(footprint.Offset.checked_add(pitched)?);
-    }
+    let total = validate_footprints(total, &footprints, &rows)?;
     let buffer = host.read_back_buffer(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -270,5 +307,35 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn validate_footprints_rejects_invalid_sentinels_and_accepts_pitched_slices() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+        let fp = |offset: u64, width: u32, height: u32, depth: u32, pitch: u32| {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    Width: width,
+                    Height: height,
+                    Depth: depth,
+                    RowPitch: pitch,
+                },
+            }
+        };
+        let valid = [fp(0, 256, 256, 1, 1024), fp(262_144, 128, 128, 1, 512)];
+        let rows = [256u32, 128];
+        // D3D12 can advertise a smaller `total` omitting the last row's tail padding.
+        assert_eq!(validate_footprints(327_000, &valid, &rows), Some(262_144 + 512 * 128));
+        // Failure sentinels and malformed descriptors must be rejected before allocation.
+        assert_eq!(validate_footprints(0, &valid, &rows), None);
+        assert_eq!(validate_footprints(u64::MAX, &valid, &rows), None);
+        assert_eq!(validate_footprints(1024, &[], &[]), None);
+        assert_eq!(validate_footprints(1024, &valid, &[256]), None);
+        assert_eq!(validate_footprints(1024, &[fp(0, 256, 256, 1, 1024)], &[0]), None);
+        assert_eq!(validate_footprints(1024, &[fp(0, 256, 256, 1, 0)], &[256]), None);
+        assert_eq!(validate_footprints(1024, &[fp(0, 0, 256, 1, 1024)], &[256]), None);
+        assert_eq!(validate_footprints(1024, &[fp(u64::MAX - 16, 4, 4, 1, 256)], &[4]), None);
     }
 }

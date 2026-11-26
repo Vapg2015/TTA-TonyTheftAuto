@@ -101,19 +101,20 @@ flowchart TD
 
 ---
 
-### FASE 1: Estabilidade da GPU (Prevenção de `DXGI_ERROR_DEVICE_REMOVED`) e Gestão de VRAM (12 GB)
+### FASE 1: Estabilidade da GPU (Prevenção de `DXGI_ERROR_DEVICE_REMOVED`) e Gestão de VRAM (12 GB) — [CONCLUÍDA EM CÓDIGO E TESTES]
 **Objetivo:** Eliminar as perdas de dispositivo (`device removed`) observadas após 6 a 49 minutos de jogo (Runs 276 e 277) quando `VICTORY_TEXTURE_BACK=1` e o `sweep` de texturas estão ativos.
 
-1. **Auditoria de Ciclo de Vida no Read-Back de Texturas (`crates/victory-gpu/src/texback.rs` e `host.rs`):**
-   - Investigar a relação entre o `sweep` (que liberou 150 cópias de textura 8 ms antes do `device removed` no Run 277) e os recursos em voo na `queue2.rs` (copy queue) e na direct queue.
-   - Garantir que `Target` / `Back` em `texback.rs` e qualquer recurso aposentado por `let_go_idle()` aguardem o fence tanto da **direct queue** quanto das **copy queues (`queue2`)** antes de liberar o `ID3D12Resource`.
-2. **Proteção de Orçamento de VRAM na RTX 4070 (12 GB / ~10.2 GB Budget):**
-   - Ajustar o equilíbrio entre `VICTORY_CARD_WINDOWS_MB`, `VICTORY_CARD_BUFFERS_MB` e `VICTORY_LEVELS_ON_DEMAND=1` para evitar exaustão do orçamento de 10.2 GB quando o jogador sai das primeiras salas para o mundo aberto.
-   - Liberar sob pressão de VRAM cópias de texturas marcadas em `copystat` como `"the sweep never lets go"` cujo endereço na memória do título já foi desmapeado ou que não são usadas há mais de 30 segundos.
-3. **Entregáveis da Fase 1:**
-   - Código em `crates/victory-gpu/src/{host.rs, texback.rs, texture.rs, queue2.rs}`.
-   - Testes unitários e de integração em `/tests/`.
-   - Documentação em `/plans/documentacao/estabilidade-vram-e-retire.md`.
+1. **Auditoria de Ciclo de Vida no Read-Back de Texturas, Descritores, Barreiras e Filas (`crates/victory-gpu`) — [CONCLUÍDO]:**
+   - Sincronizado `host::retire()` / `bury()` com watermarks 3-tupla `(direct, up, down)` cobrindo direct queue e ambas as lanes de `queue2.rs` (`can_bury()`), drenando aposentadorias no início de `sweep()`.
+   - Protegido `HostHeap::kept` com `KeptResource` (`Arc<HostTexture>`), evitando drop prematuro de `Tiled`/`ID3D12Heap`; retidas texturas em `HostList::keep_texture` para barreiras UAV, `OMSetRenderTargets` e `Host::present_now()`; bloqueadas aliasing barriers ilegais em recursos *committed* do host (`E_INVALIDARG` no `Close()`); eliminadas referências `&'a ID3D12Resource` sem guarda em produção; aposentados heaps vazios em `tiles::give_back()` e `Arc<Shadow>` em `shadow::exact()`.
+   - Endurecidos `texback::record()` (`validate_footprints`) e `resource::texture_kind()` (exclusão de depth-stencil/MSAA/não-2D), além da eliminação do crash de teardown paralelo `0xc0000005` em `queue2::tests::Warp`.
+2. **Proteção de Orçamento de VRAM na RTX 4070 (12 GB / ~10.2 GB Budget) — [CONCLUÍDO EM CÓDIGO; TUNING EM MUNDO ABERTO PENDENTE `[INCERTEZA]`]:**
+   - Endurecidos `resource::let_go_idle()` (`twin.is_none()`, contabilização real de `given_bytes()` para texturas *tiled*), `resource::room()` (`saturating_add`) e `shadow::let_go_idle()` (checagem de COM refcount em `card.staging`/`card.before`), com cobertura de `vram_idle_ms` para o orçamento de 10,2 GiB da RTX 4070.
+   - `[INCERTEZA]` O ajuste fino empírico das proporções de `VICTORY_CARD_WINDOWS_MB`/`VICTORY_CARD_BUFFERS_MB` e a validação em sessão longa de 49 minutos serão concluídos assim que o dump do jogo estiver disponível.
+3. **Entregáveis da Fase 1 — [CONCLUÍDOS]:**
+   - Código em `crates/victory-gpu/src/{host.rs, queue2.rs, descriptor/host.rs, list.rs, draw.rs, resource.rs, tiles.rs, shadow.rs, texback.rs, texture.rs, queue.rs, lib.rs}`.
+   - 7 testes unitários em `victory-gpu` + 5 testes de integração em `tests/phase1_gpu_stability.rs` (`602 passed, 0 failed, 12 ignored`; `5/5` stress paralelo sem `0xc0000005`).
+   - Documentação em `plans/documentacao/estabilidade-vram-e-retire.md`.
 
 ---
 

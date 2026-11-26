@@ -15,5 +15,6 @@ Cada arquivo `.md` criado nesta pasta deve conter:
 ## Documentos Registrados
 
 - [`fase0-baseline-e-suite-de-testes.md`](fase0-baseline-e-suite-de-testes.md) — Fase 0: Estruturação da Suíte de Testes em `/tests`, Correção de Corrida WARP em Indirect Clamp, Higienização do Log de Diagnóstico e Lints do Clippy.
+- [`estabilidade-vram-e-retire.md`](estabilidade-vram-e-retire.md) — Fase 1: Estabilidade da GPU (Lifetimes, `retire`/`bury` com `queue2`, `KeptResource`, Aliasing/UAV/RTV Retention, Hardening de `texback`, Gestão de VRAM 12 GB e Fix do Crash Paralelo `0xc0000005`).
 - [`../plano-conclusao-projeto.md`](../plano-conclusao-projeto.md) — Plano Diretor de Engenharia e Conclusão do Projeto (Fases 0 a 6).
 - [`../../description.md`](../../description.md) — Descrição Técnica Completa e Estado Atual do Projeto.

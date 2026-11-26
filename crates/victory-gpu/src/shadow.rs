@@ -2601,6 +2601,14 @@ pub(crate) fn let_go_idle() {
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
+                    && s.card.as_ref().is_none_or(|c| {
+                        crate::host::references(&c.staging) == 1
+                            && c.before
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                                .is_none_or(|b| crate::host::references(b) == 1)
+                    })
             })
             .map(|(key, _)| *key)
             .collect();
@@ -4403,19 +4411,40 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
+    let mut evicted = Vec::new();
     if map.len() >= MANY {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
+        let idle: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, (shadow, used))| {
+                Arc::strong_count(shadow) == 1
+                    && crate::host::references(&shadow.buffer) == 1
+                    && *used + LATELY <= now
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        evicted.extend(idle.into_iter().filter_map(|key| map.remove(&key).map(|(s, _)| s)));
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    let (buffer, data) = match host().and_then(|h| h.shared_buffer(len.next_multiple_of(256))) {
+        Some(made) => made,
+        None => {
+            drop(guard);
+            for shadow in evicted {
+                crate::host::retire(shadow);
+            }
+            return None;
+        }
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
     map.insert((address, len), (shadow.clone(), now));
+    drop(guard);
+    for old in evicted {
+        crate::host::retire(old);
+    }
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     Some(shadow)
 }

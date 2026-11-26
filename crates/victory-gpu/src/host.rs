@@ -68,16 +68,22 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
-/// Host objects the title let go of while a submission may still use them
-/// (a texture its descriptors name, a descriptor slot's old resource), by
-/// the submission count they wait for. The title's descriptor writes and
-/// releases reach the host at once, from its own threads, while the host
-/// runs a submission: freeing there is a GPU page fault on the freed
-/// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// Host objects the title let go of while a submission or copy-queue job may
+/// still use them (a texture its descriptors name, a descriptor slot's old
+/// resource, a retired tiled heap), keyed by the `(direct, up, down)` queue
+/// watermarks they wait for. The title's descriptor writes and releases reach
+/// the host at once, from its own threads, while the host runs a submission:
+/// freeing there is a GPU page fault on the freed resource (a device hang).
+static RETIRED: Mutex<Vec<((u64, u64, u64), Retired)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether an object retired at queue watermarks `mark` `(direct, up, down)`
+/// can be dropped safely once the queues have completed `done`.
+pub fn can_bury(mark: (u64, u64, u64), done: (u64, u64, u64)) -> bool {
+    mark.0 <= done.0 && mark.1 <= done.1 && mark.2 <= done.2
+}
 
 /// A retired object, dropped on whatever thread finishes the submission.
 struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
@@ -123,7 +129,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
-pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
+pub fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
     const NORMAL_MS: u64 = 5_000;
     const MODERATE_MS: u64 = 2_500;
     const HIGH_MS: u64 = 1_000;
@@ -201,17 +207,24 @@ fn sweep() {
     {
         return;
     }
+    // Drain objects whose copy-queue watermarks have completed since the last
+    // direct-queue bury before checking COM refcounts in the sweeps below.
+    bury(FINISHED.load(Ordering::Acquire));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// Drops `object` once every submission and copy-queue job running now has
+/// finished: at once if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    let (up, down) = crate::queue2::sent_marks();
+    let finished = FINISHED.load(Ordering::Acquire);
+    let (up_done, down_done) = crate::queue2::completed_marks();
+    let mark = (started, up, down);
+    if can_bury(mark, (finished, up_done, down_done)) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -220,19 +233,22 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((mark, Retired(Box::new(object))));
 }
 
-/// Drops what waited for submissions up to `finished`.
+/// Drops what waited for submissions up to `finished` and copy-queue jobs
+/// already completed on the GPU.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    let (up_done, down_done) = crate::queue2::completed_marks();
+    let done_mark = (finished, up_done, down_done);
+    let done: Vec<((u64, u64, u64), Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             return;
         }
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
-            .partition(|(at, _)| *at <= finished);
+            .partition(|(at, _)| can_bury(*at, done_mark));
         *retired = keep;
         done
     };
@@ -1957,6 +1973,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Host textures kept alive for commands that do not enter `states`
+    /// (aliasing/UAV barriers, render-target bindings): keeps both the COM
+    /// resource and any `Tiled` backing heaps alive until reset.
+    kept_textures: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
@@ -6148,17 +6168,16 @@ impl HostList {
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
-    /// list: the host texture and the state it leaves, if that is a change.
+    /// list: the host copy and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
     /// the texture there at submission.
     pub(crate) fn transition(
         &self,
         resource: crate::object::This,
         wanted: u32,
-    ) -> Option<(&'static ID3D12Resource, u32)> {
-        let texture = crate::resource::host_resource(resource)?;
+    ) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u32)> {
         let copy = crate::resource::host_copy(resource)?;
-        let wanted = legal_state(texture, wanted);
+        let wanted = legal_state(&copy.texture, wanted);
         // A frame shot names its pictures after the title's textures.
         #[cfg(feature = "diagnostics")]
         if crate::shot::recording() {
@@ -6184,7 +6203,7 @@ impl HostList {
         if crate::shot::recording() {
             crate::shot::leaves(&self.list, std::ptr::from_ref(self) as usize, Some(self), None, &copy, before, wanted);
         }
-        Some((texture, before))
+        Some((copy, before))
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -6676,6 +6695,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.kept_textures.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -7036,6 +7056,12 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps `copy` (and any `Tiled` backing heaps attached to it) alive until
+    /// the list is reset.
+    pub(crate) fn keep_texture(&self, copy: std::sync::Arc<crate::resource::HostTexture>) {
+        self.deferred().kept_textures.push(copy);
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -8175,6 +8201,10 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            // Keep both source and swapchain back buffer alive on the copy list
+            // until its flight finishes and `copy.reset()` runs (`late_free_present`).
+            copy.keep(texture);
+            copy.keep(&back);
             let list = &copy.list;
             list.ResourceBarrier(&[
                 transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -9255,5 +9285,39 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::{can_bury, vram_idle_ms};
+
+    #[test]
+    fn retirement_watermarks_require_direct_and_both_copy_lanes_to_complete() {
+        // Without copy queues (up/down = 0), retirement tracks the direct queue alone.
+        assert!(can_bury((5, 0, 0), (5, 0, 0)));
+        assert!(!can_bury((6, 0, 0), (5, 0, 0)));
+        // With copy queues active, every lane that had work in flight must finish.
+        assert!(!can_bury((5, 3, 2), (5, 2, 2)), "up copy lane still in flight");
+        assert!(!can_bury((5, 3, 2), (5, 3, 1)), "down copy lane still in flight");
+        assert!(!can_bury((6, 3, 2), (5, 3, 2)), "direct queue still in flight");
+        assert!(can_bury((5, 3, 2), (5, 3, 2)));
+        // Continuous copy traffic does not starve older items once their own watermarks pass.
+        assert!(can_bury((5, 3, 2), (8, 4, 3)));
+    }
+
+    #[test]
+    fn vram_idle_ms_scales_for_12gb_rtx_4070_budget() {
+        // Typical DXGI local budget on an RTX 4070 12 GB (~10.2 GiB).
+        let budget = 10_240u64 << 20;
+        let mem = |pct: u64| Some([budget, budget * pct / 100, 0, 0]);
+        assert_eq!(vram_idle_ms(None), 5_000);
+        assert_eq!(vram_idle_ms(Some([0, 0, 0, 0])), 5_000);
+        assert_eq!(vram_idle_ms(mem(50)), 5_000);
+        assert_eq!(vram_idle_ms(mem(74)), 5_000);
+        assert_eq!(vram_idle_ms(mem(75)), 2_500);
+        assert_eq!(vram_idle_ms(mem(84)), 2_500);
+        assert_eq!(vram_idle_ms(mem(85)), 1_000);
+        assert_eq!(vram_idle_ms(mem(99)), 1_000);
     }
 }

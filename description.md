@@ -150,7 +150,11 @@ Para atingir o objetivo final do projeto (**mundo renderizado corretamente, com 
 
 ### 6.5. Estabilidade e Prevenção de `DXGI_ERROR_DEVICE_REMOVED`
 - Ocorreram duas perdas de dispositivo nos testes longos recentes: Run 276 (após 6 min com `VICTORY_TEXTURE_BACK=1`) e Run 277 (após 49 min, 8 ms após o `sweep` liberar 150 cópias de textura enquanto o orçamento de VRAM de 10.2 GB estava próximo do limite).
-- É necessário auditar o ciclo de vida (`retire` / `bury` em `crates/victory-gpu/src/host.rs` e `texback.rs`) para garantir que nenhuma textura ou read-back buffer seja liberado ou invalidado enquanto uma command list na copy queue (`queue2.rs`) ou direct queue ainda referencia o recurso.
+- **Resolvido em código e validado em suíte de testes na Fase 1 (`plans/documentacao/estabilidade-vram-e-retire.md`):**
+  - `host::retire`/`bury` sincronizado com watermarks da direct queue e de ambas as lanes da copy queue (`queue2.rs`, via `can_bury()`); `sweep()` drena `bury()` antes de checar refcounts; `tiles::give_back()` e `shadow::exact()` aposentam heaps/shadows via `retire()`.
+  - `HostHeap::kept` (`descriptor/host.rs`) retém `KeptResource` com `Arc<HostTexture>` (protegendo `Tiled` heaps contra drop prematuro); `HostList::keep_texture` protege barreiras UAV, `OMSetRenderTargets` e `Host::present_now()`; `host_barrier` bloqueia aliasing barriers ilegais sobre recursos *committed* do host (`E_INVALIDARG` no `Close()`); lookups TOCTOU via `host_resource()` removidos do código de produção.
+  - `texback::record` e `resource::texture_kind` endurecidos (`validate_footprints`, exclusão de depth-stencil/MSAA/não-2D); `resource::let_go_idle` e `shadow::let_go_idle` endurecidos para contabilidade de VRAM em 12 GB.
+  - `[INCERTEZA]` A confirmação final de ausência total de `device removed` em sessões reais de 6 a 49 minutos (Runs 276/277) e o ajuste fino de orçamento VRAM em mundo aberto permanecem pendentes até a disponibilidade do dump do jogo.
 
 ---
 
@@ -167,6 +171,11 @@ Durante a inspeção e configuração técnica do ambiente local nesta máquina 
   - Corrigida a condição de corrida entre os 2 thread groups de 64 lanes no teste `indirect::tests::warp_budget_saturates_without_wraparound_and_preserves_draw_fields` (`crates/victory-gpu/src/indirect.rs`), aceitando `[1, 2]` (Grupo 0 vencedor) ou `[64, 65]` (Grupo 1 vencedor).
   - Corrigidos todos os 11 avisos pré-existentes do Clippy em `crates/victory-gpu` (`resource.rs`, `fpsbox.rs`, `draw.rs`, `pipeline/library.rs`, `queue.rs`, `shadow.rs`, `watch.rs`, `indirect.rs`) tanto no perfil padrão quanto em `--all-features`.
   - Documentação dedicada registrada em `plans/documentacao/fase0-baseline-e-suite-de-testes.md`.
+- **Estado da Fase 1 (Estabilidade GPU, Lifetimes e Gestão de VRAM 12 GB — Concluída em código/testes em 2026-11-25):**
+  - Corrigidas 8 causas-raiz de UAF, TOCTOU, descarte prematuro de `Tiled`/`ID3D12Heap`/shadows, validação de `texback` e aliasing barriers ilegais em recursos *committed* em `crates/victory-gpu`.
+  - Eliminado o crash intermitente `0xc0000005` no teardown paralelo de `queue2::tests::Warp` (`5/5` execuções paralelas consecutivas de `victory-gpu --lib` sem falhas).
+  - Adicionados 12 novos testes (7 unitários em `victory-gpu` + 5 de integração em `tests/phase1_gpu_stability.rs`), elevando a suíte do workspace para **602 passed, 0 failed, 12 ignored**, com `cargo xtask policy` e `cargo clippy` (padrão e `--all-features`) limpos.
+  - Documentação dedicada registrada em `plans/documentacao/estabilidade-vram-e-retire.md`. `[INCERTEZA: confirmação empírica de sessão longa no título real pendente do dump do jogo.]`
 
 ---
 

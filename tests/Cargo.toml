@@ -13,8 +13,13 @@ path = "suite.rs"
 name = "phase0_baseline"
 path = "phase0_baseline.rs"
 
+[[test]]
+name = "phase1_gpu_stability"
+path = "phase1_gpu_stability.rs"
+
 [dependencies]
 victory-core.workspace = true
+victory-gpu.workspace = true
 victory-hle.workspace = true
 
 [dev-dependencies]

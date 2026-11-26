@@ -768,7 +768,7 @@ impl State {
                 );
                 continue;
             };
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let Some(copy) = crate::resource::host_copy(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -786,20 +786,23 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(Some(&copy.texture), record.desc().as_ref()));
+            list.keep_texture(copy);
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let copy = crate::resource::host_copy(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(&copy.texture, record.depth_desc().as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            let handle = host.dsv(&copy.texture, record.depth_desc().as_ref());
+            list.keep_texture(copy);
+            Some(handle)
         });
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -2081,7 +2084,8 @@ impl State {
                     continue;
                 }
             };
-            let title_fills = crate::resource::host_resource(resource).is_some_and(crate::texture::title_written);
+            let title_fills = crate::resource::host_copy(resource)
+                .is_some_and(|c| crate::texture::title_written(&c.texture));
             if !title_fills {
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
@@ -2276,8 +2280,8 @@ impl State {
         if !compute {
             let described = |t: usize| {
                 crate::resource::host_made(t as This).map(|r| {
-                    // SAFETY: a live resource.
-                    let d = unsafe { r.GetDesc() };
+                    // SAFETY: a live resource kept alive by `r`.
+                    let d = unsafe { r.texture.GetDesc() };
                     format!("{t:#x} {}x{} f{}", d.Width, d.Height, d.Format.0)
                 })
             };
@@ -2850,8 +2854,8 @@ impl State {
             .iter()
             .filter_map(|&t| crate::resource::host_made(t as This))
             .map(|t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
+                // SAFETY: a live resource kept alive by `t`.
+                let d = unsafe { t.texture.GetDesc() };
                 format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
             })
             .collect();
@@ -3505,10 +3509,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             if !aliased
-                && let Some(t) = crate::resource::host_resource(*resource as This)
-                && crate::texture::title_written(t)
+                && let Some(copy) = crate::resource::host_copy(*resource as This)
+                && crate::texture::title_written(&copy.texture)
             {
-                crate::texture::upload(list, *resource as This, t);
+                crate::texture::upload(list, *resource as This, &copy.texture);
             }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
@@ -3523,9 +3527,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             };
             crate::list::ensure_state(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
-            if let Some(t) = crate::resource::host_resource(*resource as This) {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
+            if let Some(copy) = crate::resource::host_copy(*resource as This) {
+                // SAFETY: a live resource kept alive by `copy`.
+                let d = unsafe { copy.texture.GetDesc() };
                 if d.Flags.0 & 7 == 0 {
                     tracing::debug!(
                         resource = format_args!("{resource:#x}"),
@@ -3660,8 +3664,8 @@ fn view_state(view: Option<&View>) -> String {
 fn describe(view: Option<&View>) -> String {
     let texture = |r: This| {
         crate::resource::host_made(r).map(|t| {
-            // SAFETY: a live resource.
-            let d = unsafe { t.GetDesc() };
+            // SAFETY: a live resource kept alive by `t`.
+            let d = unsafe { t.texture.GetDesc() };
             format!("{}x{} f{} flags {:#x} of {r:?}", d.Width, d.Height, d.Format.0, d.Flags.0)
         })
     };
