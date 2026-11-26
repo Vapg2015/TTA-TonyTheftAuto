@@ -80,9 +80,6 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
-    /// Shared adaptive selective copy-back policy (`crate::backreads`):
-    /// `0 = Observing`, `1 = GpuOnly`, `2 = AlwaysCopyBack`.
-    back_policy: Arc<AtomicU8>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2379,7 +2376,7 @@ impl Drop for Shadow {
             WINDOW_CARD_BYTES.fetch_sub(self.uploaded, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            crate::backreads::unregister_selective(self.id);
+            crate::backreads::unregister_copy(self.id);
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -2701,6 +2698,11 @@ impl Shadow {
         self.id
     }
 
+    /// The 64 KiB title memory page containing `offset` inside this copy.
+    pub(crate) fn title_page(&self, offset: usize) -> usize {
+        (self.start as usize + offset) / PAGE
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -2757,7 +2759,6 @@ impl Shadow {
             window: false,
             uploaded: 0,
             place: None,
-            back_policy: Arc::new(AtomicU8::new(crate::backreads::POLICY_ALWAYS_COPY_BACK)),
         }
     }
 
@@ -2787,12 +2788,6 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        if crate::backreads::selective_active()
-            && self.back_policy.load(Ordering::Relaxed) == crate::backreads::POLICY_GPU_ONLY
-        {
-            crate::backreads::note_skipped(len);
-            return;
-        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -3075,13 +3070,13 @@ impl Shadow {
         }
         crate::host::shaders_write(start + at, &title[..]);
         if self.put_back_own(start + at, &title[..]) {
-            crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true);
+            crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true, false);
             return n;
         }
         crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "pc relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false);
+        crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false, false);
         n
     }
 
@@ -3394,6 +3389,7 @@ impl Shadow {
                 stale_pages_in(base, &copied, a, e, &written)
             };
             for page in stale {
+                crate::backreads::demote_page(page, crate::backreads::DemoteReason::CpuWrite);
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
                     continue;
@@ -3597,7 +3593,7 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        let (mut bytes, mut run, mut force_full) = (0, None, false);
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -3609,13 +3605,9 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
-                if *at != 0
-                    && write > *at
-                    && self.back_policy.load(Ordering::Relaxed) != crate::backreads::POLICY_ALWAYS_COPY_BACK
-                {
-                    self.back_policy
-                        .store(crate::backreads::POLICY_ALWAYS_COPY_BACK, Ordering::Release);
-                    crate::backreads::demote_selective(self.id, crate::backreads::DemoteReason::CpuWrite);
+                if *at != 0 && write > *at {
+                    force_full |=
+                        crate::backreads::demote_page(page, crate::backreads::DemoteReason::CpuWrite);
                 }
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
@@ -3625,22 +3617,35 @@ impl Shadow {
                 }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                bytes += self.copy_with_mode(
+                    (first * PAGE).max(from),
+                    (page * PAGE).min(to),
+                    force_full,
+                );
+                force_full = false;
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+            bytes += self.copy_with_mode(
+                (first * PAGE).max(from),
+                ((last + 1) * PAGE).min(to),
+                force_full,
+            );
         }
         bytes
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.copy_with_mode(from, to, false)
+    }
+
+    fn copy_with_mode(&self, from: usize, to: usize, force_full: bool) -> usize {
         let _reads_as = crate::backreads::reading_as(crate::backreads::REFRESH, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        if self.card.is_some() && from < to && copy_changed() && self.copy_changed(from, to) {
+        if !force_full && self.card.is_some() && from < to && copy_changed() && self.copy_changed(from, to) {
             return to - from;
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -3952,13 +3957,13 @@ impl Shadow {
         }
         crate::host::shaders_write(start + at, &title[..]);
         if self.put_back_own(start + at, &title[..]) {
-            crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true);
+            crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true, true);
             return n;
         }
         crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false);
+        crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false, true);
         n
     }
 }
@@ -3977,31 +3982,13 @@ fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    let end = start.saturating_add(len);
-    let demote: Vec<u64> = {
-        let mut map = buffers();
-        let ids = if crate::backreads::selective_enabled() && len > 0 {
-            map.range(..(end, usize::MAX))
-                .rev()
-                .take(256)
-                .filter(|(k, e)| **k != (start, resource) && e.end > start)
-                .filter_map(|(_, e)| e.shadow.as_ref().filter(|s| s.card.is_some()).map(|s| s.id))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        map.insert(
-            (start, resource),
-            Entry {
-                end,
-                shadow: None,
-            },
-        );
-        ids
-    };
-    for id in demote {
-        crate::backreads::demote_selective(id, crate::backreads::DemoteReason::Overlap);
-    }
+    buffers().insert(
+        (start, resource),
+        Entry {
+            end: start.saturating_add(len),
+            shadow: None,
+        },
+    );
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -4165,27 +4152,17 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         let shadow = Arc::new(shadow);
-        let is_card = shadow.card.is_some();
-        if is_card {
+        if shadow.card.is_some() {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
         entry.shadow = Some(shadow.clone());
-        if is_card && crate::backreads::selective_enabled() {
-            let end = key.0.saturating_add(len);
-            let overlapping = map
-                .range(..(end, usize::MAX))
-                .rev()
-                .take(256)
-                .any(|(other_key, other_entry)| *other_key != key && other_entry.end > key.0);
-            drop(map);
-            crate::backreads::register_selective(
-                shadow.id,
-                shadow.start,
-                shadow.len,
-                shadow.back_policy.clone(),
-                overlapping,
-            );
-        }
+        drop(map);
+        crate::backreads::demote_pages_in_range(
+            shadow.start,
+            shadow.len,
+            shadow.id,
+            crate::backreads::DemoteReason::Overlap,
+        );
         return Some(shadow);
     }
     entry.shadow.clone()
@@ -4411,6 +4388,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    drop(map);
+    crate::backreads::demote_pages_in_range(
+        shadow.start,
+        shadow.len,
+        shadow.id,
+        crate::backreads::DemoteReason::Overlap,
+    );
     Some(shadow)
 }
 

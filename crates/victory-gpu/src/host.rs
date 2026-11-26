@@ -4563,11 +4563,13 @@ impl Host {
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
+        let mut overlap_pages: Vec<usize> = Vec::new();
         if let Some((differs, dwords)) = differs {
             // SAFETY: the mapping of the results. The compares of these
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
+            let skip = crate::backreads::skip_guard();
             let mut seen = std::collections::HashSet::new();
             for &(number, plan) in plans {
                 let mut flags: Vec<(usize, u32, bool)> = plan
@@ -4589,22 +4591,38 @@ impl Host {
                     }
                 }
                 let fetched = flagged_pieces(&flags);
-                numbers.extend(fetched.iter().copied());
                 for r in &plan.ranges {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     for p in 0..r.span.pieces {
-                        if !fetched.contains(&(copy, r.span.first + p)) {
+                        let piece = r.span.first + p;
+                        if !fetched.contains(&(copy, piece)) {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && seen.insert((copy, lo, hi)) {
-                            pieces.push((r.shadow.clone(), lo, hi, total));
-                            total += (hi - lo) as u64;
+                        if lo < hi {
+                            let title_page = r.shadow.title_page(lo);
+                            if let Some(gpu_only) = skip.as_deref()
+                                && let Some(&owner) = gpu_only.get(&title_page)
+                            {
+                                if owner == r.shadow.id() {
+                                    crate::backreads::note_skipped((hi - lo) as u64);
+                                    continue;
+                                }
+                                overlap_pages.push(title_page);
+                            }
+                            numbers.push((copy, piece));
+                            if seen.insert((copy, lo, hi)) {
+                                pieces.push((r.shadow.clone(), lo, hi, total));
+                                total += (hi - lo) as u64;
+                            }
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
+        }
+        for page in overlap_pages {
+            crate::backreads::demote_page(page, crate::backreads::DemoteReason::Overlap);
         }
         BESIDE_STATS[0].fetch_add(again, Ordering::Relaxed);
         if pieces.is_empty() {
@@ -4781,6 +4799,7 @@ impl Host {
         use std::sync::Arc;
         type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
         let mut pieces: Vec<Piece> = Vec::new();
+        let mut overlap_pages: Vec<usize> = Vec::new();
         {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             let Some(work) = work.as_ref() else {
@@ -4789,6 +4808,7 @@ impl Host {
             let Some(inflight) = &work.inflight else {
                 return false;
             };
+            let skip = crate::backreads::skip_guard();
             let dwords = (work.differs.2 / 4) as usize;
             // SAFETY: the mappings of the results and the tickets. The
             // compares and fetches of these plans have run, and their dwords
@@ -4844,6 +4864,16 @@ impl Host {
                         if lo >= hi || !seen.insert((copy, lo, hi)) {
                             continue;
                         }
+                        let title_page = r.shadow.title_page(lo);
+                        if let Some(gpu_only) = skip.as_deref()
+                            && let Some(&owner) = gpu_only.get(&title_page)
+                        {
+                            if owner == r.shadow.id() {
+                                crate::backreads::note_skipped((hi - lo) as u64);
+                                continue;
+                            }
+                            overlap_pages.push(title_page);
+                        }
                         let from = inflight_piece_from(&r.span, p);
                         let Some(&k) = tickets.get(&(copy, piece)) else {
                             return false;
@@ -4865,6 +4895,9 @@ impl Host {
                     }
                 }
             }
+        }
+        for page in overlap_pages {
+            crate::backreads::demote_page(page, crate::backreads::DemoteReason::Overlap);
         }
         // Outside the lock: no slot of these plans is written over before
         // their tickets are landed (`inflight_tickets_landed`, after this).

@@ -15,8 +15,8 @@ use victory_gpu::framelog::{
     fast_core_count, select_fast_cpu_sets, select_slow_cpu_sets, slow_core_count, slow_cores_min,
 };
 use victory_gpu::{
-    ABSENT_EVENT_ONLY, BackObservation, BackPolicy, SelectiveDecision, absent_note_valid,
-    parse_absent_ms, title_memory_committed,
+    ABSENT_EVENT_ONLY, BackObservation, BackPolicy, PageTransition, SelectiveDecision,
+    SelectivePageMap, absent_note_valid, parse_absent_ms, title_memory_committed,
 };
 use victory_hle::modules::dstorage::choose_worker_count;
 use victory_hle::modules::xmem::XMemVirtualAlloc;
@@ -148,4 +148,62 @@ fn i7_12700kf_hybrid_core_selection_and_dstorage_worker_sizing() {
     assert!(fast_core_count() >= 1);
     assert!(slow_cores_min() >= 1);
     let _ = slow_core_count();
+}
+
+#[test]
+fn selective_page_map_promotes_gpu_private_pages_inside_shared_174mib_heap() {
+    // Mirrors the real title layout observed in live diagnostics: a large shared
+    // heap (174 MiB = 2,784 x 64 KiB pages) holding GPU-private shader outputs,
+    // CPU-written regions, and smaller overlapping sub-buffers simultaneously.
+    let mut pages = SelectivePageMap::new(4, 2);
+    const HEAP_OWNER: u64 = 1;
+    const SUB_BUFFER_OWNER: u64 = 2;
+    let base_page = 0x2d56_0000usize / (64 * 1024);
+    let gpu_page_a = base_page + 10;
+    let gpu_page_b = base_page + 11;
+    let cpu_page = base_page + 12;
+    let overlap_page = base_page + 13;
+
+    for frame in 1..=2u64 {
+        for _ in 0..2 {
+            for p in [gpu_page_a, gpu_page_b, overlap_page] {
+                pages.observe_page(p, HEAP_OWNER, BackObservation::CleanOwn { frame });
+            }
+        }
+    }
+    assert_eq!(pages.gpu_only_owner(gpu_page_a), Some(HEAP_OWNER));
+    assert_eq!(pages.gpu_only_owner(gpu_page_b), Some(HEAP_OWNER));
+    assert_eq!(pages.gpu_only_owner(overlap_page), Some(HEAP_OWNER));
+
+    // CPU write to `cpu_page` stays isolated; sibling GPU-only pages stay promoted.
+    assert_eq!(
+        pages.observe_page(cpu_page, HEAP_OWNER, BackObservation::ExternalTouch),
+        PageTransition::None
+    );
+    assert_eq!(pages.page_state(cpu_page), Some((HEAP_OWNER, BackPolicy::AlwaysCopyBack)));
+    assert_eq!(pages.gpu_only_owner(gpu_page_a), Some(HEAP_OWNER));
+
+    // Materializing an overlapping sub-buffer on `overlap_page` demotes ONLY `overlap_page`.
+    assert_eq!(
+        pages.demote_range_except(overlap_page, overlap_page, SUB_BUFFER_OWNER),
+        vec![overlap_page]
+    );
+    assert_eq!(pages.gpu_only_owner(overlap_page), None);
+    assert_eq!(pages.gpu_only_owner(gpu_page_a), Some(HEAP_OWNER));
+    assert_eq!(pages.gpu_only_owner(gpu_page_b), Some(HEAP_OWNER));
+
+    // A second host copy writing directly to `gpu_page_b` triggers immediate overlap demotion.
+    assert_eq!(
+        pages.observe_page(gpu_page_b, SUB_BUFFER_OWNER, BackObservation::CleanOwn { frame: 5 }),
+        PageTransition::DemotedOverlap
+    );
+    assert_eq!(pages.gpu_only_owner(gpu_page_b), None);
+    assert_eq!(pages.gpu_only_owner(gpu_page_a), Some(HEAP_OWNER));
+
+    // Late CPU write or remap on `gpu_page_a` demotes / clears cleanly.
+    assert!(pages.demote_page(gpu_page_a));
+    assert_eq!(pages.gpu_only_owner(gpu_page_a), None);
+    assert!(!pages.demote_page(gpu_page_a));
+    pages.remove_range(gpu_page_a, gpu_page_a);
+    assert!(pages.is_observing_or_new(gpu_page_a, HEAP_OWNER));
 }

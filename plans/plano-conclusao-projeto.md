@@ -121,19 +121,18 @@ flowchart TD
 ### FASE 2: Otimização da Thread de Submissão e Redução do Tráfego CPU↔GPU — [CONCLUÍDA EM CÓDIGO E TESTES]
 **Objetivo:** Reduzir o tempo da thread de submissão (atualmente o principal limitador de frame em ~78–83 ms/frame nas primeiras salas, deixando a RTX 4070 ociosa de 12 a 40 ms por frame).
 
-1. **Eliminação do Copy-Back Desnecessário (`crates/victory-gpu/src/{shadow.rs, host.rs, backreads.rs, inplace.rs}`) — [CONCLUÍDO]:**
-   - `backreads.rs` habilitado em todos os builds Windows com máquina de estados `SelectiveDecision` (`VICTORY_SELECTIVE_BACK=1|alt`) baseada em observação limpa de working-set sobre views próprias (`VirtualUnlock` + `QueryWorkingSetEx`).
-   - Buffers card-resident não sobrepostos (`>= 64 KiB`, configurável via `VICTORY_SELECTIVE_BACK_MIN_KB`) que completam 32 observações limpas em 16 frames distintos promovem a `GpuOnly` e pulam o copy-back em `Shadow::gpu_writes()`, com rebaixamento imediato em escrita CPU (`copy_stale`), leitura da camada (`touched`), sobreposição (`register`) ou sentinela de working-set (`line`).
-2. **Cache de Blocos Não Mapeados Baseado em Eventos (`VICTORY_ABSENT_ONCE` em `crates/victory-gpu/src/watch.rs` e `xmem.rs`) — [CONCLUÍDO]:**
-   - Substituído o TTL fixo de `100 ms` por invalidação orientada a eventos (`ABSENT_EVENT_ONLY`, com `VICTORY_ABSENT_MS=1..=60000` como fallback opcional), gravação da nota inicial em `protect_here` e novo hook `title_memory_committed(at, len)` disparado por `XMemVirtualAlloc(..., MEM_COMMIT)` sem poluir `g.viewed`.
-3. **Ajuste Fino de Threads para o Intel i7-12700KF (`crates/victory-gpu/src/{framelog.rs, spread.rs}` e `crates/victory-hle/src/modules/dstorage.rs`) — [CONCLUÍDO]:**
-   - Piso de E-cores (`VICTORY_SLOW_CORES_MIN`) reduzido de 8 para **4** em `framelog.rs`, destravando `VICTORY_DISK_CORES=slow` na topologia 8P/16T + 4E do i7-12700KF.
-   - `dstorage::choose_worker_count` dimensiona o pool 1:1 para os 4 E-cores quando `VICTORY_DISK_CORES=slow` está ativo (com override explícito `VICTORY_DISK_WORKERS=<N>`).
+1. **Eliminação do Copy-Back Desnecessário por Página de 64 KiB (`crates/victory-gpu/src/{shadow.rs, host.rs, backreads.rs, inplace.rs}`) — [CONCLUÍDO EM CÓDIGO/TESTES; A/B AO VIVO PENDENTE]:**
+   - `backreads.rs` habilitado em todos os builds Windows com `SelectivePageMap` (`VICTORY_SELECTIVE_BACK=1|alt`), operando por página de 64 KiB (evoluído após o teste real de 18,4 min provar que 60,3 MB/frame e 45,4 ms/frame residem em heaps compartilhados de 24–174 MiB).
+   - Páginas de 64 KiB em buffers card-resident (`>= 64 KiB`) que completam 32 observações limpas (`own == true`, 0 páginas de 4 KiB tocadas) em 16 frames distintos promovem a `GpuOnly` e pulam o DMA PCIe + merge CPU em `relay_card_back` / `relay_card_inflight`, com rebaixamento imediato por página em `CpuWrite`, `LayerRead`, `Overlap` ou sentinela de working-set.
+2. **Cache de Blocos Não Mapeados Baseado em Eventos (`VICTORY_ABSENT_ONCE` em `crates/victory-gpu/src/watch.rs` e `xmem.rs`) — [CONCLUÍDO E VERIFICADO AO VIVO]:**
+   - Validado em 18,4 min reais no PC alvo: **0** perguntas redundantes ao Windows vs **42.487.285** blocos respondidos do cache (**100,00% de hit rate**).
+3. **Ajuste Fino de Threads para o Intel i7-12700KF (`crates/victory-gpu/src/{framelog.rs, spread.rs}` e `crates/victory-hle/src/modules/dstorage.rs`) — [CONCLUÍDO E VERIFICADO AO VIVO]:**
+   - Validado em 18,4 min reais no PC alvo: `workers=4 total_logical=20 slow_cores=4 ok=true`; vazamento para E-cores: render **0/925**, submit **0/10.051**, recording **0/98.383** (**0,00%**).
 4. **Entregáveis da Fase 2 — [CONCLUÍDOS]:**
    - Código em `crates/victory-gpu/src/{watch.rs, backreads.rs, shadow.rs, host.rs, inplace.rs, framelog.rs, spread.rs, lib.rs}` e `crates/victory-hle/src/modules/{dstorage.rs, xmem.rs}`.
-   - 7 testes unitários nos crates + 3 testes de integração em `tests/phase2_submit_and_threads.rs` (`612 passed, 0 failed, 12 ignored`).
+   - 8 testes unitários nos crates + 4 testes de integração em `tests/phase2_submit_and_threads.rs` (`614 passed, 0 failed, 12 ignored`).
    - Documentação em `plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
-   - `[INCERTEZA]` Medição empírica de ganho em ms/frame e confirmação visual com `VICTORY_SELECTIVE_BACK=alt` em gameplay ao vivo no PC alvo pendentes de execução.
+   - `[INCERTEZA]` Medição empírica A/B da versão v2 (64 KiB por página) de `VICTORY_SELECTIVE_BACK=alt` em gameplay ao vivo pendente do teste de confirmação.
 
 ---
 

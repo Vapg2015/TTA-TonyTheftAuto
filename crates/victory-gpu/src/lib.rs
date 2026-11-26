@@ -83,7 +83,9 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use backreads::{BackObservation, BackPolicy, SelectiveDecision};
+pub use backreads::{
+    BackObservation, BackPolicy, PageTransition, SelectiveDecision, SelectivePageMap,
+};
 #[cfg(windows)]
 pub use host::{can_bury, on_failure, vram_idle_ms};
 #[cfg(windows)]

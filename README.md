@@ -95,35 +95,41 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   `plans/documentacao/estabilidade-vram-e-retire.md`. `[INCERTEZA: long-session runtime
   confirmation for Runs 276/277 remains pending until live gameplay runs are executed.]`
 
-### Phase 2 — Submit Thread, Event-Driven Absent Cache, Selective Copy-Back & i7-12700KF Threading (2026-11-26)
+### Phase 2 — Submit Thread, Event-Driven Absent Cache, Per-Page (64 KiB) Selective Copy-Back & i7-12700KF Threading (2026-11-26)
 
-- **Event-driven absent-block caching (`watch.rs`, `xmem.rs`):**
-  Upgraded `VICTORY_ABSENT_ONCE=1|event` from a fixed 100 ms TTL (which expired mid-frame on
-  100–490 ms world frames) to event-driven invalidation (`ABSENT_EVENT_ONLY`, with optional
-  `VICTORY_ABSENT_MS=1..=60000` fallback), cached initial verification notes inside
-  `protect_here`, cleared absent notes on `writing()` / `title_memory_written()`, and wired
-  `XMemVirtualAlloc(..., MEM_COMMIT)` to a dedicated `title_memory_committed(at, len)` hook that
-  invalidates absent notes without polluting `g.viewed`.
-- **Adaptive selective copy-back (`backreads.rs`, `shadow.rs`, `host.rs`, `inplace.rs`):**
-  Enabled `backreads` in standard Windows builds (not only `--features diagnostics`) and added
-  opt-in `VICTORY_SELECTIVE_BACK=1|alt` (with `VICTORY_SELECTIVE_BACK_MIN_KB`,
-  `VICTORY_SELECTIVE_BACK_LOOKS`, `VICTORY_SELECTIVE_BACK_FRAMES`). Card-resident non-overlapping
-  buffers that complete clean own-view working-set observations promote to `GpuOnly` and skip
-  copy-back at `Shadow::gpu_writes()`, with immediate permanent demotion to `AlwaysCopyBack` on
-  CPU write (`copy_stale`), layer read (`touched`), buffer overlap (`register`), or periodic
-  working-set sentinel hits (`line`). Enabling `VICTORY_SELECTIVE_BACK` automatically enables
-  own-view copy-back (`inplace::back_own`) unless `VICTORY_BACK_OWN_VIEW=0` is explicitly set.
+- **Event-driven absent-block caching (`watch.rs`, `xmem.rs`) — verified live (100.00% hit rate):**
+  Upgraded `VICTORY_ABSENT_ONCE=1|event` from a fixed 100 ms TTL to event-driven invalidation
+  (`ABSENT_EVENT_ONLY`, with optional `VICTORY_ABSENT_MS=1..=60000` fallback), cached initial
+  verification notes in `protect_here`, cleared absent notes on `writing()` /
+  `title_memory_written()`, and wired `XMemVirtualAlloc(..., MEM_COMMIT)` to
+  `title_memory_committed(at, len)` without polluting `g.viewed`. In an 18.4-minute live run on
+  i7-12700KF + RTX 4070 12 GB: **0 redundant Windows queries vs 42,487,285 cache hits (100.00%)**.
+- **Per-64 KiB-page adaptive selective copy-back (`backreads.rs`, `shadow.rs`, `host.rs`,
+  `inplace.rs`):**
+  Enabled `backreads` in all Windows builds and implemented per-64 KiB-page opt-in
+  `VICTORY_SELECTIVE_BACK=1|alt` (`SelectivePageMap`, `skip_guard` in `relay_card_back` and
+  `relay_card_inflight`), motivated by the initial live run showing that 60.3 MB/frame (45.4
+  ms/frame) of copy-back lives inside shared 24–174 MiB heaps where whole-buffer policies stayed
+  pinned to `AlwaysCopyBack`. Individual 64 KiB pages that complete clean `own == true`
+  working-set probes (0 touched 4 KiB pages across 32 looks / 16 frames) promote to `GpuOnly` and
+  skip PCIe fetch + CPU merge, with instant per-page demotion on `CpuWrite` (`copy_stale` /
+  `merge_under_writes`), `LayerRead` (`touched`), `Overlap` (`lookup` / `loose` / mismatched owner),
+  and batched working-set sentinel checks (`line`, with automatic re-trim across `=alt` flips).
 - **Intel i7-12700KF (8P/16T + 4E) hybrid thread affinity & DirectStorage sizing
-  (`framelog.rs`, `spread.rs`, `dstorage.rs`):**
-  Lowered `VICTORY_SLOW_CORES_MIN` default from hardcoded 8 to **4** (so `VICTORY_DISK_CORES=slow`
-  works on 4-E-core Alder Lake CPUs rather than silently falling back) and sized the DirectStorage
-  worker pool 1:1 to `slow_cores` (4 workers on 4 E-cores instead of 20) when
-  `VICTORY_DISK_CORES=slow` is active, with explicit override via `VICTORY_DISK_WORKERS=<N>`.
-- **Added 10 Phase 2 tests (7 unit tests across `victory-gpu` / `victory-hle` + 3 integration
-  tests in `tests/phase2_submit_and_threads.rs`, workspace total: 612 passed, 0 failed, 12
-  ignored)** and documented details in `plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
-  `[INCERTEZA: live frame-time impact on the target i7-12700KF + RTX 4070 12 GB machine remains to
-  be measured in gameplay.]`
+  (`framelog.rs`, `spread.rs`, `dstorage.rs`) — verified live:**
+  Lowered `VICTORY_SLOW_CORES_MIN` default from 8 to **4** and sized DirectStorage workers 1:1 to
+  `slow_cores` (`4` workers on 4 E-cores with `VICTORY_DISK_CORES=slow`, override via
+  `VICTORY_DISK_WORKERS=<N>`). Verified live over 18.4 minutes: `workers=4 slow_cores=4 ok=true`,
+  and slow-core leakage was **0/925** render, **0/10,051** submit, **0/98,383** recording (**0.00%**).
+- **Phase 1 stability also empirically confirmed in the same 18.4-minute live session:**
+  0 errors, 0 driver events, 0 device losses across 138,353 texture copies created, 124,836 evicted
+  (31,128 MB freed), 2,432 `texback` read-backs landed, and VRAM steady at 9,708 / 10,873 MB.
+- **Added 12 Phase 2 tests (8 unit tests across `victory-gpu` / `victory-hle` + 4 integration
+  tests in `tests/phase2_submit_and_threads.rs`, workspace total: 614 passed, 0 failed, 12
+  ignored)** and documented live metrics + architecture in
+  `plans/documentacao/otimizacao-submit-thread-e-copyback.md`. `[INCERTEZA: live A/B frame-time
+  gain of the 64 KiB page-granularity selective copy-back upgrade remains to be measured in the
+  follow-up confirmation run.]`
 
 ### Newest (2026-11-25, night UTC)
 
