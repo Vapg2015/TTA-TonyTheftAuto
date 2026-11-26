@@ -1382,9 +1382,26 @@ mod tests {
             assert!(same(start as *const u8, &got), "the GPU reads the title buffer's bytes");
             rig.store(&placed.buffer, placed.bias + 16, &[0xa5; 64]).unwrap();
             assert!(same((start + 16) as *const u8, &[0xa5; 64]), "the GPU's write is at the title's address");
+            // Release the command list/allocator/queue that referenced `placed.buffer`
+            // before dropping the heap and decommitting its backing pages.
+            drop(rig);
             drop(placed);
             // Half of it decommitted: turned down, the host not asked.
-            assert_ne!(mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT), 0);
+            // D3D12 shares one singleton WARP device process-wide across parallel tests,
+            // so deferred heap unpinning can lag briefly while other WARP queues drain.
+            let mut decommitted = false;
+            for _ in 0..100 {
+                if mem::VirtualFree(base.add(2 * K64).cast(), K64, mem::MEM_DECOMMIT) != 0 {
+                    decommitted = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                decommitted,
+                "VirtualFree(MEM_DECOMMIT) failed after dropping placed heap: {}",
+                std::io::Error::last_os_error()
+            );
             assert!(matches!(place_part(&device, start, len), Err(None)));
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
         }

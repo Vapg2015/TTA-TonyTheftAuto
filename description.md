@@ -1,0 +1,182 @@
+# Descrição Técnica e Estado Atual do Projeto (`TTA-TonyTheftAuto` / `VIctory Fork`)
+
+> **Última atualização:** 2026-11-25  
+> **Base de código analisada:** Commit `d827419` (Run 279)  
+> **Propósito deste documento:** Servir como base de conhecimento técnico permanente para todas as sessões futuras de engenharia de porting, otimização e correção de bugs.
+
+---
+
+## 1. Visão Geral do Projeto
+
+Este repositório é um fork em desenvolvimento ativo do **[VIctory](https://github.com/Marvisak/VIctory)** (licenciado sob `GPL-3.0-or-later`), uma camada de compatibilidade e tradução de alto desempenho escrita em **Rust (Edition 2024, Toolchain `1.98.1-x86_64-pc-windows-msvc`)** que executa nativamente no Windows 10/11 (x86-64) um título de **Xbox Series X|S** a partir dos arquivos fornecidos localmente pelo usuário.
+
+### Como a camada funciona em alto nível:
+1. **Execução Nativa de Código CPU (`victory-pe` + `victory-loader`):** Como o Xbox Series X|S utiliza uma CPU AMD Zen 2 (x86-64) e arquivos PE32+, o código de máquina do executável principal e das DLLs do título roda **sem tradução binária** dentro do próprio processo do `victory.exe`. O loader gera uma cópia preparada do PE (marcada como DLL, sem entry point automático e com TLS estático redirecionado), carrega-a via loader do Windows e vincula manualmente todas as importações.
+2. **Emulação de Instruções Exclusivas do Console (`victory-loader::console_insn`):** Instruções suportadas pelo AMD Zen 2 do console, mas ausentes em CPUs Intel (`clzero`, loops de `clzero` de 12 e 15 bytes, `monitorx`, `mwaitx`, `rdpru`, `rdpid`, `clwb`, `extrq`, `insertq`), são interceptadas via *Vectored Exception Handler* (`STATUS_ILLEGAL_INSTRUCTION`) e emuladas (ou substituídas por `NOP` in-place no caso de `clwb`).
+3. **High-Level Emulation das APIs do Sistema Xbox (`victory-hle`):** Implementa as DLLs exclusivas do sistema Xbox (`xgameruntime.dll`, `xmem.dll`, `d3d12_xs.dll`, `XCRDAPI.dll` / DirectStorage, `gameinput.dll`, `apu.dll`, `acp.dll`, etc.) e aplica uma política estrita (`HostPolicy`) para repassar apenas API sets seguros do Windows (`System32`), reescrevendo caminhos de drives virtuais do console (`G:\` para o pacote do jogo, `T:\` para temporários, `Z:\` para persistent local storage).
+4. **Tradução de D3D12.X para D3D12 Host (`victory-gpu`):** Intercepta chamadas monolíticas do Direct3D 12.X do console (mantendo os limites de *put pointer* inline em zero para forçar chamadas de método), gerencia a diferença entre a **memória unificada do console** e a **memória separada (RAM vs. VRAM) do PC** por meio de `MEM_WRITE_WATCH`, page guards (`PAGE_READONLY` sobre múltiplas views de páginas físicas), cópias em VRAM com hash/compare via compute shaders na GPU, e read-back de texturas/buffers escritos por shaders.
+5. **Recompilador de Shaders GFX10 → DXIL SM 6.6 (`victory-shader`):** Extrai binários nativos AMD RDNA2 (ISA GFX10) embutidos nos containers DXBC/XDAT e arquivos `SGD5`, converte para SSA IR, remove máscaras `EXEC` (estruturizando o controle de fluxo por lane), rastreia descritores bindless (`ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]`) e endereços raw de 40 bits, adapta programas `wave64` para GPUs `wave32`, aplica passes de otimização (`DEAD`, `FOLD`, `REUSE`, `FACTS`, `LOADS`, `FIRST`) e emite containers DXIL Shader Model 6.6 validados e cacheados em disco.
+
+---
+
+## 2. Regra #1: Política Estrita de Assets (`docs/asset-policy.md`)
+
+**Nenhum arquivo, código, shader, textura, captura de tela ou dado derivado do jogo pode jamais ser armazenado ou commitado no repositório.**
+- **Verificação estática (`cargo xtask policy`):** Executada pelo hook `.githooks/pre-commit` e pela suíte de testes (`repository_passes_policy`). Opera como *allowlist*:
+  - Extensões permitidas: `rs`, `toml`, `md`, `txt`, `lock`, `yml`, `yaml`, `json`, `hlsl`, `hlsli`, `ps1`, `cmd`, `sh`.
+  - Nomes permitidos: `.gitignore`, `.gitattributes`, `.editorconfig`, `.victory-root`, `pre-commit`, `LICENSE`, `LICENSE-MIT`, `LICENSE-APACHE`.
+  - Tamanho máximo por arquivo: **512 KiB** (`MAX_FILE_SIZE = 524_288`).
+  - Corrida máxima de caracteres alfanuméricos/hex/base64 contíguos: **512 caracteres** (`MAX_ENCODED_RUN = 512`).
+  - Assinaturas binárias proibidas (`MZ`, `DXBC`, `DDS `, `RIFF`, `BC\xC0\xDE`, `PDB`, `PK`, `7z`, etc.) e proibição de bytes `NUL`.
+  - Única exceção autorizada: `crates/victory-formats/src/bcpack-tables.bin` (~78 KB de tabelas constantes do formato de compressão de texturas BCPack).
+- **Verificação em tempo de execução (`victory_core::ensure_outside_repo`):** Qualquer diretório de jogo (`game_dir`), cache (`cache_dir`) ou dados (`data_dir`) configurado em `victory.toml` ou variáveis de ambiente é rejeitado se estiver dentro da árvore do repositório (identificada pelo arquivo `.victory-root`).
+
+---
+
+## 3. Especificações do PC Alvo vs. Ambiente de Referência do Fork
+
+| Componente | PC Alvo do Projeto (Usuário) | PC de Referência dos Logs (Runs 253–279) | Impacto Técnico no Porting |
+|------------|------------------------------|------------------------------------------|----------------------------|
+| **Processador (CPU)** | **Intel Core i7-12700KF** (Alder Lake: 8 P-cores / 16 threads + 4 E-cores / 4 threads = **20 processadores lógicos**, AVX2) | Intel Core i7-14700KF (Raptor Lake: 8 P-cores / 16 threads + 12 E-cores = 28 processadores lógicos) | Ambos são CPUs híbridas Intel (sem `clzero`/`monitorx`/`mwaitx` nativos). O i7-12700KF possui os mesmos 8 P-cores (16 threads rápidas) onde rodam as threads de render, gravação e submit (`VICTORY_FAST_CORES`), e 4 E-cores (vs 12). O DirectStorage cria workers conforme o total de núcleos lógicos (20 workers no i7-12700KF). |
+| **Placa de Vídeo (GPU)** | **NVIDIA GeForce RTX 4070 12GB** | **NVIDIA GeForce RTX 4070 12GB** | **Correspondência 1:1 exata.** Mesma arquitetura Ada Lovelace, mesmo limite de waves de 32 lanes (`min=32 max=32`), mesmo suporte a Mesh Shaders, SM 6.6 e GPU Upload Heaps (Resizable BAR), e mesmo orçamento de VRAM (~10.2 a 11.2 GB). |
+| **Memória RAM** | **32 GB** | **32 GB** | **Correspondência 1:1 exata.** O processo consome ~22.9–24 GB de commit privado (~16–18.5 GB em RAM física) mais ~3.8–5.7 GB de memória compartilhada com a GPU, deixando 0.85–3.6 GB livres. Exige Pagefile configurado no SSD. |
+| **Armazenamento** | **SSD 1 TB** | SSD NVMe | Essencial para streaming via DirectStorage (`XCRDAPI.dll`), leitura da biblioteca mapeada de pipelines (`~310 MB`), cache de shaders traduzidos e arquivo de paginação do Windows. |
+
+---
+
+## 4. Estrutura Completa do Repositório e Arquitetura de Crates
+
+```text
+TTA-TonyTheftAuto/
+├── .cargo/config.toml           # Alias `cargo xtask`
+├── .githooks/pre-commit         # Hook que executa `cargo xtask policy --staged`
+├── .github/workflows/ci.yml     # Pipeline CI (clippy default, clippy --all-features, cargo test)
+├── AGY.md                       # Diretrizes comportamentais e de engenharia para agentes de IA
+├── Cargo.toml                   # Manifesto do workspace Rust (resolver 3, edition 2024, perfil `diag`)
+├── rust-toolchain.toml          # Toolchain pinado: 1.98.1 (x86_64-pc-windows-msvc, rustfmt, clippy)
+├── victory.example.toml         # Exemplo de configuração de caminhos (game_dir, cache_dir, data_dir)
+├── apps/
+│   └── victory/                 # CLI principal (`inspect`, `census`, `lib-exports`, `shader-info`, `translate`, `run`, `config`)
+├── crates/
+│   ├── victory-core/            # Configuração (`Config`), validação `ensure_outside_repo`, logging (`tracing`)
+│   ├── victory-pe/              # Parser read-only de imagens PE32+ (x86-64), seções, imports, TLS e `.lib`
+│   ├── victory-loader/          # Patching de PE para DLL, mapeamento, TLS slot 0 redirect, crash handler, emulação Zen 2 (`console_insn.rs`)
+│   ├── victory-hle/             # Implementação das APIs do console Xbox Series (`xmem`, `dstorage`, `d3d12x`, `xgameruntime`, `gameinput`, `audio`, `files`, etc.)
+│   ├── victory-gpu/             # Backend D3D12.X -> D3D12 Host, gerenciamento de memória/views/guards, command lists/queues, indirect draws, pipelines, frame shot
+│   ├── victory-shader/          # Recompilador de shaders AMD GFX10 -> DXIL SM 6.6, structurizer, resource tracker, emulador BVH ray intersection, otimizador bitcode
+│   ├── victory-formats/         # Layouts de texturas tiled do console (detiling/tiling), decodificador BCPack e áudio XMA2
+│   ├── victory-pipeline/        # Trait `Converter` e cache endereçado por conteúdo (BLAKE3)
+│   └── victory-game/            # Formatos específicos do título (`sgd5.rs` para containers de shaders compactados) e identificação de builds
+├── diagnostics/
+│   ├── README.md                # Documentação dos logs de diagnóstico higienizados
+│   └── timing-run-2026-11-25.txt# Log real de execução (Run 278) com métricas detalhadas de CPU, GPU e memória
+├── docs/
+│   ├── architecture.md          # Diagrama de fluxo de dados, resolução de imports e pipeline de shaders
+│   ├── asset-policy.md          # Regra #1 de proteção contra commit de dados proprietários
+│   └── fork-ray-tracing.md      # Arquitetura do ray tracing do título (`XboxBvhBuilder.dll` + instructions BVH)
+├── tests/
+│   └── fixtures/hle-probe/      # DLL sintética ("stand-in title") usada pelos testes de integração do loader
+└── xtask/                       # Ferramenta de manutenção (`cargo xtask policy`, `cargo xtask install-hooks`)
+```
+
+---
+
+## 5. Fase Atual do Projeto (Status Detalhado — Run 279)
+
+### 5.1. O que já está funcional:
+- **Boot, Menus e Tela Inicial:** Funcionam a **30 FPS** constantes (taxa nativa do console), com áudio de menu, vídeo de abertura (`bink2scarlett.dll`), decodificação de vozes XMA e streams Opus, e entrada via controle XInput ou teclado mapeado.
+- **Sistema de Save/Load:** O jogo salva checkpoints automaticamente em `VICTORY_DATA_DIR` e os recarrega corretamente.
+- **Cutscene de Abertura:** Reproduz do início ao fim, na ordem correta e iluminada (cartões de título, créditos, cenas noturnas e ao entardecer).
+- **Cena Inicial de Gameplay (Prólogo) e Mundo Aberto Inicial:**
+  - Renderiza personagens, paredes, texturas, céu, exterior iluminado pelo sol, HUD e menu de pausa.
+  - **Física e Renderização da Água (Corrigida nos Runs 276–279):** Com a integração do PR #999 (`VICTORY_TEXTURE_BACK=1` em `crates/victory-gpu/src/texback.rs`) e `VICTORY_CARD_HASH_LEN=1`, as texturas de altura e deslocamento das ondas geradas por compute shaders são lidas de volta e convertidas para o layout tiled na memória do título, permitindo que a CPU calcule a flutuação dos barcos (resolvendo o bug em que o barco afundava e a missão falhava imediatamente).
+
+### 5.2. Métricas Atuais de Desempenho:
+- **Primeiras salas (câmera parada):** **8 a 10.3 FPS** (~97 a 109.7 ms por frame em ~3.850 draws; ~122 ms em vistas mais pesadas com 6.774 draws).
+- **Cutscene de abertura:** **5 a 8.5 FPS** dependendo do trecho.
+- **Câmera em movimento / Streaming de mundo:** Média cai para **~4.5 FPS**, com cerca de metade do tempo gasto em frames longos de **~490 ms** nos quais a GPU fica ociosa por ~330 ms aguardando jobs da CPU do título (principalmente ~850 remapeamentos de memória via `CopyPageMappingsBatchX`, ~260 uploads de textura e ~450 leituras de disco em um único frame).
+
+### 5.3. Conjunto de Switches do Run 279 (Melhor Configuração Testada até Agora):
+As otimizações mais recentes estão protegidas por variáveis de ambiente (desligadas por padrão). O conjunto que entregou o melhor resultado visual e de desempenho no Run 279 é:
+```powershell
+$env:VICTORY_LEVELS_ON_DEMAND="1"
+$env:VICTORY_ASYNC_SUBMIT="1"
+$env:VICTORY_QUEUE2="1"
+$env:VICTORY_INDIRECT_WINDOW="1"
+$env:VICTORY_TEXTURE_NO_WAIT="1"
+$env:VICTORY_MERGE_GAP="64"
+$env:VICTORY_MERGE_RUNS="4096"
+$env:VICTORY_STAGING_POOL="0"
+$env:VICTORY_COPY_PLAIN="1"
+$env:VICTORY_JOIN_PARTS="1"
+$env:VICTORY_BACK_OWN_VIEW="1"
+$env:VICTORY_INDIRECT_GATHER="1"
+$env:VICTORY_CARD_REHASH_RUNS="1"
+$env:VICTORY_CARD_WINDOWS_MB="2048"
+$env:VICTORY_CARD_BUFFERS_MIN_KB="64"
+$env:VICTORY_CARD_BUFFERS_MB="1280"
+$env:VICTORY_TEXTURE_BACK="1"
+$env:VICTORY_CARD_HASH_LEN="1"
+$env:VICTORY_ABSENT_ONCE="1"
+```
+
+---
+
+## 6. Problemas Conhecidos e Gargalos Técnicos para Concluir o Projeto
+
+Para atingir o objetivo final do projeto (**mundo renderizado corretamente, com iluminação completa e taxa de quadros jogável rumo aos 30 FPS / 33.3 ms no PC alvo, sem perda de dispositivo**), existem **5 frentes técnicas principais** identificadas nos logs e no código:
+
+### 6.1. Iluminação Indireta e Sombras (Ray Tracing em `docs/fork-ray-tracing.md`)
+- **Sintoma:** Tudo que não recebe luz direta do sol fica completamente preto (interiores sem sol, lado sombreado de rostos, salas iluminadas apenas por lâmpadas).
+- **Causa:** A luz indireta (probes, bounce, reflexos) e as sombras de lâmpadas e do sol são calculadas via Ray Tracing em compute shaders usando `XboxBvhBuilder.dll` (52 programas compute) e 64 programas de traversal que executam as instruções de hardware `image_bvh64_intersect_ray` e `image_bvh_intersect_ray` lendo endereços raw de 40 bits.
+- **O que falta resolver:**
+  1. Dos 52 programas do builder, 49 traduzem, mas com `VICTORY_BVH_BUILDER=1` o builder permanece desligado porque a regra de segurança (`crates/victory-gpu/src/pipeline.rs`) exige que **todos** os pipelines criados pelo builder tenham um host pipeline válido (alguns ainda falham na criação/tradução por requisitos de `wave64` em GPU `wave32`).
+  2. Dos 64 programas de trace, 59 traduzem; **faltam 5 programas de shadow-mask trace**.
+  3. No módulo `crates/victory-gpu/src/memory.rs`, acessos por endereço raw a páginas de memória do título que ainda não possuem cópia registrada no diretório retornam 0 (leituras) ou são descartados (escritas) no frame atual, só criando a cópia para o próximo frame via buffer de `faults`. É necessário pré-mapear toda a extensão da alocação do título em torno dos ponteiros conhecidos.
+
+### 6.2. Gargalo da Thread de Submissão e Copy-Back Desnecessário (`victory-gpu`)
+- **Desperdício massivo no Copy-Back (`VICTORY_BACK_READS`):** No Run 277, foram copiados **497 GB** da GPU de volta para a memória do título em 49 minutos (~42 a 70 MB por frame). A instrumentação provou que das 438.000 escritas analisadas, **60%** nunca foram tocadas antes da próxima escrita, **36%** foram lidas apenas pelo próprio refresh da camada, **3.8%** foram sobrescritas pela CPU do título e **apenas 0.19%** foram potencialmente lidas pela CPU do jogo. Implementar rastreamento seletivo (lazy copy-back sob demanda via guard page de leitura ou lista de buffers realmente lidos pela CPU) eliminará quase todo o tráfego de copy-back e o tempo de comparação na CPU/GPU.
+- **Consultas `VirtualQuery` em blocos não mapeados (`VICTORY_ABSENT_ONCE`):** Em cenas externas, a thread de submissão gastava **44 ms/frame** perguntando ao Windows sobre blocos sabidamente não mapeados (~690.000 chamadas em 20s). O cache atual de `100 ms` expira antes mesmo de um frame longo terminar; vincular a invalidação aos eventos reais de mapeamento (`title_memory_remapped`) em vez de um TTL fixo de 100 ms eliminará esse custo.
+- **Overhead das listas `send-and-hash` e `compare` na GPU:** Mesmo com `VICTORY_CARD_HASH_LEN=1`, o hashing na GPU ainda consome ~17–23 ms do tempo de GPU. A paralelização do shader de hash/compare para 64 threads por peça (como proposto no PR #1014 upstream) pode reduzir esse custo para ~2–4 ms.
+
+### 6.3. Travamentos (Stutters de ~490 ms) durante Movimentação de Câmera e Streaming
+- **Remapeamento de páginas físicas (`CopyPageMappingsBatchX` → `xmem::map_alias`):** Durante o streaming, o título mapeia ~850 páginas de 64 KiB por frame no seu tiled heap, cada uma exigindo chamadas `UnmapViewOfFile2` e `MapViewOfFile3` no kernel do Windows, custando **246 ms em um único frame** (quase tudo aguardando o lock de espaço de endereçamento do processo).
+- Tentativas anteriores de coalescer páginas contíguas do pool em uma única view reduziram o tempo de 140 ms para 79 ms, mas causaram corrupção visual em rostos (pretos/vermelhos) porque alguma parte do código de streaming ou de guards assume views unitárias de 64 KiB. Precisa ser investigado com testes unitários isolados sobre `xmem::map_alias` e `watch.rs`.
+
+### 6.4. Otimização de Shaders, Indirect Draws e Pipelines Faltantes
+- **Bug de Leitura Fora dos Limites em `VICTORY_SHADER_OPT=127` (Bit 64 `WIDE`):** Agrupar `s_buffer_load_dwordx4` em uma única chamada reduziu os buffer loads em 38% em 20.154 shaders, mas deixou a água preta no Run 277 porque um load de 4 dwords no offset 328 de uma view de 340 bytes lê 1 dword além do fim da view (onde a 4ª dword era dead code na versão escalar). Corrigir o passe `WIDE` em `crates/victory-shader/src/emit/lower.rs` para emitir load agrupado apenas para as dwords efetivamente vivas (ou respeitando o alinhamento/limite seguro) destravará essa redução de 38% de loads sem corromper os 90 shaders de iluminação.
+- **Métodos de criação de pipeline não implementados (`slot=0x218` e `slot=0x1c8`):** O log `diagnostics/timing-run-2026-11-25.txt` mostra avisos em `victory_gpu::device` para `slot=0x218` e `slot=0x1c8`, resultando em ~89 draws/frame descartados (`dropped 89 without a host pipeline`).
+- **Clamp de Indirect Draws e Limite de `Dispatch` (65.535):** Cerca de 993 comandos indiretos por frame ainda exigem passes de clamp individuais (`VICTORY_INDIRECT_WINDOW` / `VICTORY_INDIRECT_GATHER`), e passes de compute indireto que pedem ~77.500 grupos em X são truncados em 65.535.
+
+### 6.5. Estabilidade e Prevenção de `DXGI_ERROR_DEVICE_REMOVED`
+- Ocorreram duas perdas de dispositivo nos testes longos recentes: Run 276 (após 6 min com `VICTORY_TEXTURE_BACK=1`) e Run 277 (após 49 min, 8 ms após o `sweep` liberar 150 cópias de textura enquanto o orçamento de VRAM de 10.2 GB estava próximo do limite).
+- É necessário auditar o ciclo de vida (`retire` / `bury` em `crates/victory-gpu/src/host.rs` e `texback.rs`) para garantir que nenhuma textura ou read-back buffer seja liberado ou invalidado enquanto uma command list na copy queue (`queue2.rs`) ou direct queue ainda referencia o recurso.
+
+---
+
+## 7. Diagnóstico do Ambiente Local e Baseline da Suíte de Testes (Verificado em 2026-11-25)
+
+Durante a inspeção e configuração técnica do ambiente local nesta máquina (**Intel i7-12700KF | RTX 4070 12GB | 32GB RAM | SSD 1TB**):
+- **Git & Repositório:** Clone ativo na branch `main` (commit `d827419`), apontando para `https://github.com/Vapg2015/TTA-TonyTheftAuto.git`. Hooks instalados via `cargo xtask install-hooks` (`.githooks/pre-commit`).
+- **Rust Toolchain (`rustup`):** O toolchain pinado em `rust-toolchain.toml` (`1.98.1-x86_64-pc-windows-msvc` com `rustfmt` e `clippy`) está instalado e ativo (`rustc 1.98.1`, `cargo 1.98.1`).
+- **MSVC & Windows 10/11 SDK (`Visual Studio 2022 BuildTools`):** Instalado em `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` com `Microsoft.VisualStudio.Workload.VCTools` (`link.exe`, bibliotecas de importação do Windows e `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxil.dll`).
+- **Dados do Jogo (`victory.toml`):** O usuário informou que ainda não possui o dump do título; o desenvolvimento e a validação serão conduzidos inicialmente via suíte de testes automatizados (`cargo test --workspace`).
+- **Estrutura da Suíte de Testes Raiz (`/tests`):** Integrada ao workspace Cargo como pacote `victory-tests` (`tests/Cargo.toml`, `tests/suite.rs`, `tests/phase0_baseline.rs`), mantendo `tests/fixtures/hle-probe` excluído como fixture standalone. Toda nova funcionalidade deve registrar testes em `/tests` para execução automática via `cargo test --workspace --locked`.
+- **Estado da Fase 0 (Baseline, Clippy e Política de Assets — Concluída em 2026-11-25):**
+  - Corrigida a violação de tamanho em `diagnostics/timing-run-2026-11-25.txt` (recortado para `373.481 bytes`, abaixo do limite de `524.288 bytes` de `xtask/src/policy.rs`, preservando o cabeçalho de inicialização e as últimas 1.200 linhas de métricas de mundo).
+  - Corrigida a condição de corrida entre os 2 thread groups de 64 lanes no teste `indirect::tests::warp_budget_saturates_without_wraparound_and_preserves_draw_fields` (`crates/victory-gpu/src/indirect.rs`), aceitando `[1, 2]` (Grupo 0 vencedor) ou `[64, 65]` (Grupo 1 vencedor).
+  - Corrigidos todos os 11 avisos pré-existentes do Clippy em `crates/victory-gpu` (`resource.rs`, `fpsbox.rs`, `draw.rs`, `pipeline/library.rs`, `queue.rs`, `shadow.rs`, `watch.rs`, `indirect.rs`) tanto no perfil padrão quanto em `--all-features`.
+  - Documentação dedicada registrada em `plans/documentacao/fase0-baseline-e-suite-de-testes.md`.
+
+---
+
+## 8. Diretrizes de Desenvolvimento e Qualidade deste Repositório
+
+Todas as intervenções neste projeto seguem obrigatoriamente:
+1. **Regras de `AGY.md`:** Pensar antes de codificar, simplicidade acima de tudo, mudanças cirúrgicas, execução orientada a metas verificáveis, respeito à arquitetura existente, verificação honesta (nunca fingir testes), segurança em primeiro lugar e documentação consistente.
+2. **Política de Testes (`/tests` e `cargo test --workspace`):** Toda funcionalidade criada, editada ou implementada deve possuir teste correspondente adicionado à suíte de testes (incluindo `/tests` na raiz do projeto) e passar em `cargo test --workspace --locked` e `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`.
+3. **Documentação Contínua:**
+   - Atualizar sempre `README.md` e `description.md` a cada funcionalidade criada, editada ou implementada.
+   - Criar documentação específica de cada nova funcionalidade em `/plans/documentacao/<funcionalidade>.md`.
+4. **Controle de Versão e Asset Policy:** Executar `cargo xtask policy` antes de cada commit e realizar o commit das alterações finalizadas para o GitHub.
+5. **Transparência sobre Incertezas:** Nunca inventar comportamentos não confirmados; marcar qualquer ponto que dependa de confirmação empírica ou busca externa com `[INCERTEZA]` e perguntar ao usuário antes de decisões que dependam de sua preferência.

@@ -746,6 +746,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-tests"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "victory-core",
+ "victory-hle",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

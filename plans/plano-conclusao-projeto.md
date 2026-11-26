@@ -1,0 +1,219 @@
+# Plano Diretor de Engenharia e Conclusão do Projeto (`VIctory Fork` — Xbox Series para PC Windows)
+
+> **Data de Criação:** 2026-11-25  
+> **Hardware Alvo:** Intel Core i7-12700KF (20 threads) | NVIDIA RTX 4070 12GB | 32GB RAM | SSD 1TB (Windows 10/11 x64)  
+> **Objetivo Final:** Executar o título de Xbox Series X nativamente no PC alvo de forma estável (sem `device removed`), com iluminação completa (incluindo áreas sombreadas / Ray Tracing) e desempenho jogável (~30 FPS constantes, eliminando os gargalos de CPU/GPU e os travamentos de streaming).
+
+---
+
+## 1. Instalações e Pré-Requisitos Necessários no PC Alvo
+
+Antes de iniciar os ciclos de compilação, validação de shaders e execução do título no PC com **i7-12700KF + RTX 4070 12GB + 32GB RAM + SSD 1TB**, os seguintes componentes devem estar instalados e configurados:
+
+### 1.1. Toolchain de Compilação e Sistema (Diagnóstico Real da Máquina)
+1. **Rust Toolchain (`1.98.1-x86_64-pc-windows-msvc`) — [INSTALADO E VERIFICADO]:**
+   - Gerenciado via `rustup` a partir do arquivo `rust-toolchain.toml` na raiz do projeto (`rustc 1.98.1` e `cargo 1.98.1` instalados e verificados nesta máquina, incluindo `rustfmt` e `clippy`).
+2. **Visual Studio 2022 Build Tools (Workload C++) & Windows 10/11 SDK — [INSTALADO E VERIFICADO]:**
+   - Instalado em `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` com `Microsoft.VisualStudio.Workload.VCTools` (`--includeRecommended`).
+   - Fornece o linker `link.exe`, bibliotecas de importação do Windows (`kernel32.lib`, `d3d12.lib`, `dxgi.lib`, `msvcrt.lib`) e a DLL `dxil.dll` do Windows SDK (usada por `victory translate --validate` e pelos testes do `victory-shader` para validar containers DXIL SM 6.6).
+3. **Driver NVIDIA Game Ready / Studio Atualizado (RTX 4070 12GB):**
+   - Suporte completo a Direct3D 12 Agility / Shader Model 6.6, Mesh Shaders e **Resizable BAR (`GPU Upload Heaps`)**.
+   - Verificar no Painel de Controle da NVIDIA se **Resizable BAR** está habilitado na BIOS/placa-mãe (permite o uso de `VICTORY_WINDOW_UPLOAD=1` e melhora transferências para VRAM).
+4. **Git para Windows + Hooks de Política de Assets — [INSTALADO E VERIFICADO]:**
+   - Hook de pré-commit do repositório ativado com:
+     ```powershell
+     cargo xtask install-hooks
+     cargo xtask policy
+     ```
+
+### 1.2. Configuração Crítica do Sistema Operacional (Memória Virtual / Pagefile)
+- **Por que é obrigatório:** O título aloca ~23 a 24 GB de commit privado (~16 a 18.5 GB de working set em RAM física) além de ~4.8 a 5.7 GB de memória compartilhada com a RTX 4070. Em um PC com **32 GB de RAM**, o limite de commit do Windows pode ser atingido durante o carregamento do mundo, causando crash com **Windows Error 1455 (`ERROR_COMMITMENT_LIMIT`)**.
+- **Ação necessária no Windows:**
+  - Configurar o **Arquivo de Paginação (Pagefile)** no **SSD de 1 TB** com tamanho mínimo de **24.576 MB (24 GB)** e máximo de **32.768 MB (32 GB)** (garantindo pelo menos 56–64 GB de limite total de commit no Windows).
+
+---
+
+## 2. Arquivos Necessários e Estrutura de Diretórios
+
+### 2.1. Arquivos Fora do Repositório (Dados do Usuário — Regra #1)
+Para executar e testar o jogo completo, os arquivos do título devem residir **obrigatoriamente fora do repositório** (por exemplo, em `D:\victory-data\` ou `C:\victory-data\` no SSD de 1 TB):
+- `game_dir`: Diretório contendo o dump próprio do título Xbox Series (`<titulo>.exe`, `MicrosoftGame.config`, `XboxBvhBuilder.dll`, `amd_fidelityfx_loader_xbox.dll`, `libhttpclient.gdk.dll`, `bink2scarlett.dll`, e arquivos de pacotes/shaders `.sgd5`).
+- `cache_dir`: Diretório para dados derivados (imagens PE preparadas em `cache/images`, cache de shaders traduzidos em `cache/shaders`, biblioteca de pipelines D3D12 `host-pipelines.bin`). Padrão: `%LOCALAPPDATA%\victory\cache`.
+- `data_dir`: Diretório para saves persistentes (`<title_id>/storage`), arquivos temporários (`<title_id>/temp`) e `crashes.log`. Padrão: `%LOCALAPPDATA%\victory\data`.
+
+### 2.2. Arquivos de Configuração e Governança na Raiz do Projeto
+| Arquivo / Pasta | Papel no Projeto | Status |
+|-----------------|------------------|--------|
+| `victory.toml` | Configuração local (git-ignored) criada a partir de `victory.example.toml` apontando para `game_dir`, `cache_dir` e `data_dir`. | Criar localmente (não commitado) |
+| `README.md` | Documentação principal e diário de progresso/runs do projeto. | Existente (atualizar a cada feature) |
+| `description.md` | Base consolidada da arquitetura, hardware alvo e estado técnico do projeto. | Criado na raiz |
+| `AGY.md` | Regras de engenharia e qualidade de código para todas as implementações. | Existente |
+| `/plans/` | Pasta contendo este plano diretor e subpasta `/plans/documentacao/`. | Criada |
+| `/plans/documentacao/` | Pasta onde cada nova funcionalidade terá seu arquivo `.md` técnico dedicado. | Criada |
+| `/tests/` | Pasta raiz da suíte de testes de integração do workspace (além de `tests/fixtures/hle-probe`). | Existente (expandir a cada feature) |
+
+---
+
+## 3. Diagnóstico da Estrutura de Testes (`/tests`) e Adequação às Diretrizes
+
+Uma das diretrizes centrais do projeto determina:
+> *"Sempre que você criar, editar ou implementar uma nova funcionalidade, crie o teste para ela e adicione ao Suite de Testes dentro da pasta `/tests` na raiz do projeto."*
+
+### Como o Cargo Workspace lida com `/tests` atualmente:
+- Hoje, o `Cargo.toml` da raiz define um `[workspace]` virtual (`members = ["crates/*", "apps/*", "xtask"]`, `exclude = ["tests/fixtures"]`).
+- Em um workspace virtual puro do Cargo (sem seção `[package]` no `Cargo.toml` raiz), arquivos `.rs` colocados diretamente em `/tests/*.rs` **não são compilados automaticamente** pelo `cargo test --workspace` a menos que:
+  1. Exista um crate membro de testes de integração (por exemplo, registrar um crate `victory-tests` apontando para `tests` ou incluir `tests` como membro do workspace com um `tests/Cargo.toml`), **OU**
+  2. Os testes em `/tests` sejam referenciados via atributo `#[path = "..."]` / integrados em um pacote de suíte na pasta `/tests`.
+- **Passo 0 do nosso plano de implementação:** Estruturar `/tests` como um crate membro do workspace (`tests/Cargo.toml`, mantendo `tests/fixtures` excluído) para que todo arquivo de teste criado dentro de `/tests/*.rs` seja automaticamente executado por `cargo test --workspace` e validado pelo `cargo clippy --workspace --all-targets`.
+
+---
+
+## 4. Roteiro Passo a Passo (Fases de Execução) para Concluir o Projeto
+
+O plano de execução está dividido em **7 Fases Sequenciais e Verificáveis**, ordenadas por impacto em estabilidade, desempenho (rumo aos 30 FPS no i7-12700KF + RTX 4070 12GB) e fidelidade visual (iluminação completa).
+
+```mermaid
+flowchart TD
+    F0["Fase 0: Ambiente, Suíte /tests e Baseline no i7-12700KF + RTX 4070"] --> F1["Fase 1: Estabilidade de VRAM e Correção de Device Removed"]
+    F1 --> F2["Fase 2: Otimização de CPU (Submit Thread, Lazy Copy-Back e Absent Cache)"]
+    F2 --> F3["Fase 3: Eliminação de Stutters de Streaming (xmem::map_alias e DirectStorage)"]
+    F3 --> F4["Fase 4: Otimização de GPU (Shaders WIDE fix, Hash/Compare 64-lanes, Indirect Clamp)"]
+    F4 --> F5["Fase 5: Iluminação Completa e Ray Tracing (XboxBvhBuilder + 5 Shaders Shadow-Mask)"]
+    F5 --> F6["Fase 6: Consolidação de Defaults, Limpeza de Lints e Validação Final 30 FPS"]
+```
+
+---
+
+### FASE 0: Preparação do Ambiente, Correção do Baseline de CI/Testes e Suíte `/tests` — [CONCLUÍDA]
+**Objetivo:** Deixar `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` e `cargo xtask policy` 100% verdes, e estruturar `/tests` como membro oficial do workspace.
+
+1. **Ambiente e Toolchain — [CONCLUÍDO]:**
+   - `rustc 1.98.1`, `cargo 1.98.1`, Visual Studio 2022 Build Tools (`link.exe`), Windows 11 SDK (`10.0.26100.0` / `dxil.dll`) e git hooks (`cargo xtask install-hooks`) instalados e verificados.
+2. **Correção das 2 Falhas Pré-Existentes e dos 11 Avisos do Clippy — [CONCLUÍDO]:**
+   - **Falha 1 (`xtask` asset policy):** `diagnostics/timing-run-2026-11-25.txt` recortado para `373.481 bytes` (< 512 KiB), preservando o cabeçalho de inicialização e as últimas 1.200 linhas de métricas de mundo.
+   - **Falha 2 (`victory-gpu` indirect test):** Corrigida a condição de corrida entre os 2 thread groups no adaptador WARP em `indirect::tests::warp_budget_saturates_without_wraparound_and_preserves_draw_fields` (`crates/victory-gpu/src/indirect.rs`).
+   - **Avisos do Clippy (`victory-gpu`):** Corrigidos todos os 11 lints em `resource.rs`, `fpsbox.rs`, `draw.rs`, `pipeline/library.rs`, `queue.rs`, `shadow.rs`, `watch.rs` e `indirect.rs`.
+3. **Estruturação da Suíte de Testes Raiz (`/tests`) — [CONCLUÍDO]:**
+   - Criado o pacote `victory-tests` em `tests/Cargo.toml`, `tests/suite.rs` e `tests/phase0_baseline.rs`, integrado ao workspace em `Cargo.toml`. Documentação registrada em `plans/documentacao/fase0-baseline-e-suite-de-testes.md`.
+4. **Configuração Local e Warm-up de Shaders (Pendente — quando o dump do jogo estiver disponível):**
+   - Copiar `victory.example.toml` para `victory.toml` e apontar `game_dir` para o dump no SSD de 1 TB.
+   - Executar `cargo run --release -p victory -- config` e `cargo run --release -p victory -- translate --warm all --jobs 20`.
+
+---
+
+### FASE 1: Estabilidade da GPU (Prevenção de `DXGI_ERROR_DEVICE_REMOVED`) e Gestão de VRAM (12 GB)
+**Objetivo:** Eliminar as perdas de dispositivo (`device removed`) observadas após 6 a 49 minutos de jogo (Runs 276 e 277) quando `VICTORY_TEXTURE_BACK=1` e o `sweep` de texturas estão ativos.
+
+1. **Auditoria de Ciclo de Vida no Read-Back de Texturas (`crates/victory-gpu/src/texback.rs` e `host.rs`):**
+   - Investigar a relação entre o `sweep` (que liberou 150 cópias de textura 8 ms antes do `device removed` no Run 277) e os recursos em voo na `queue2.rs` (copy queue) e na direct queue.
+   - Garantir que `Target` / `Back` em `texback.rs` e qualquer recurso aposentado por `let_go_idle()` aguardem o fence tanto da **direct queue** quanto das **copy queues (`queue2`)** antes de liberar o `ID3D12Resource`.
+2. **Proteção de Orçamento de VRAM na RTX 4070 (12 GB / ~10.2 GB Budget):**
+   - Ajustar o equilíbrio entre `VICTORY_CARD_WINDOWS_MB`, `VICTORY_CARD_BUFFERS_MB` e `VICTORY_LEVELS_ON_DEMAND=1` para evitar exaustão do orçamento de 10.2 GB quando o jogador sai das primeiras salas para o mundo aberto.
+   - Liberar sob pressão de VRAM cópias de texturas marcadas em `copystat` como `"the sweep never lets go"` cujo endereço na memória do título já foi desmapeado ou que não são usadas há mais de 30 segundos.
+3. **Entregáveis da Fase 1:**
+   - Código em `crates/victory-gpu/src/{host.rs, texback.rs, texture.rs, queue2.rs}`.
+   - Testes unitários e de integração em `/tests/`.
+   - Documentação em `/plans/documentacao/estabilidade-vram-e-retire.md`.
+
+---
+
+### FASE 2: Otimização da Thread de Submissão e Redução do Tráfego CPU↔GPU
+**Objetivo:** Reduzir o tempo da thread de submissão (atualmente o principal limitador de frame em ~78–83 ms/frame nas primeiras salas, deixando a RTX 4070 ociosa de 12 a 40 ms por frame).
+
+1. **Eliminação do Copy-Back Desnecessário (`crates/victory-gpu/src/shadow.rs`, `host.rs`, `backreads.rs`):**
+   - Hoje, 42 a 70 MB por frame (497 GB em 49 minutos) são copiados da GPU para a memória do título, embora **apenas 0.19%** das escritas sejam lidas pela CPU do título.
+   - Implementar filtro de copy-back seletivo: buffers em VRAM que a CPU nunca lê permanecem apenas na VRAM (ou têm suas páginas protegidas com guard de leitura / lista de exclusão baseada em histórico de leitura da CPU), realizando o fetch/copy-back apenas para os buffers que a CPU do título efetivamente acessa.
+2. **Cache de Blocos Não Mapeados Baseado em Eventos (`VICTORY_ABSENT_ONCE` em `crates/victory-gpu/src/watch.rs`):**
+   - Substituir a expiração fixa de 100 ms (que é menor que a duração de um frame longo e ainda deixa passar 50–60% das 690.000 chamadas `VirtualQuery`) por invalidação explícita disparada quando `xmem` mapeia uma nova região (`title_memory_remapped` / `XMemVirtualAlloc` / `XMemMapPhysicalPages`).
+   - Meta: Cortar os ~44 ms/frame gastos em `VirtualQuery` de blocos ausentes em cenas abertas para perto de **0 ms**.
+3. **Ajuste Fino de Threads para o Intel i7-12700KF (`crates/victory-gpu/src/spread.rs` e `crates/victory-hle/src/modules/dstorage.rs`):**
+   - No i7-12700KF temos **16 threads em P-cores** e **4 threads em E-cores** (vs 12 E-cores no i7-14700KF).
+   - Validar o comportamento de `VICTORY_FAST_CORES` (mantendo render, recording, submit e copy-back nos 16 P-threads) e dimensionar o pool de workers do DirectStorage (`VICTORY_DISK_CORES`) para não disputar P-cores com as threads de gravação D3D12 durante frames de streaming.
+4. **Entregáveis da Fase 2:**
+   - Código em `crates/victory-gpu/src/{watch.rs, shadow.rs, host.rs, spread.rs}` e `crates/victory-hle/src/modules/dstorage.rs`.
+   - Testes na pasta `/tests/`.
+   - Documentação em `/plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
+
+---
+
+### FASE 3: Eliminação dos Stutters de Streaming (~490 ms) em `xmem::map_alias`
+**Objetivo:** Reduzir os picos de ~246 a 574 ms gastos em `CopyPageMappingsBatchX` (`xmem::map_alias`) quando a câmera se move e o título faz streaming de texturas.
+
+1. **Investigação e Correção do Mapeamento em Lote de Páginas Físicas (`crates/victory-hle/src/modules/xmem.rs` e `crates/victory-gpu/src/watch.rs`):**
+   - Analisar por que o agrupamento anterior de páginas contíguas do pool em uma única view (`1.8 a 4.2 páginas por view`, que reduziu o tempo de remap de 140 ms para 79 ms) causou corrupção nas texturas de rostos.
+   - Hipóteses a verificar no código:
+     - Desalinhamento quando um `UnmapViewOfFile2` subsequente tenta desmapear apenas *uma* página de 64 KiB que fazia parte de uma view agrupada maior (no Windows, `UnmapViewOfFile2` desmapeia a view inteira criada por `MapViewOfFile3`, o que removeria as páginas vizinhas ainda em uso!).
+     - Se essa for a causa confirmada no código, a solução exata é: ao desmapear ou remapear uma sub-página de uma view coalescida, dividir/remapar as páginas remanescentes da view, **ou** usar placeholders e paralelizar/otimizar o rastreamento de guards sem perder páginas adjacentes.
+2. **Otimização do Orçamento de Upload de Texturas (`crates/victory-gpu/src/texture.rs`):**
+   - Avaliar o orçamento de tempo por frame do passo de texturas (atualmente 250 ms, que domina frames longos de streaming em mundo aberto) para distribuir uploads não urgentes em múltiplos frames sem estourar a latência de frame.
+3. **Entregáveis da Fase 3:**
+   - Código em `crates/victory-hle/src/modules/xmem.rs` e `crates/victory-gpu/src/{watch.rs, texture.rs}`.
+   - Testes reproduzindo mapeamento, coalescência e desmapeamento parcial de páginas em `/tests/`.
+   - Documentação em `/plans/documentacao/otimizacao-streaming-xmem.md`.
+
+---
+
+### FASE 4: Otimização de Tempo de GPU (Shaders, Hash/Compare e Indirect Draws)
+**Objetivo:** Reduzir o tempo de execução na RTX 4070 (tanto nas listas internas da camada quanto nos comandos do próprio título).
+
+1. **Correção do Passe `WIDE` (Bit 64 de `VICTORY_SHADER_OPT` em `crates/victory-shader/src/emit/lower.rs`):**
+   - O passe que agrupa `s_buffer_load_dwordx2..x16` em leituras de 4 dwords (`raw_dwords`) reduz os buffer loads em **38%** em 20.154 shaders, mas escureceu a água no Run 277 porque lê dwords mortas (dead code) que ultrapassam o fim de uma view de 340 bytes (offset 328 + 16 bytes = 344 > 340).
+   - **Correção:** Verificar quais dwords do registrador destino da instrução `s_buffer_load_dwordxN` são efetivamente lidas no programa IR antes de escolher a largura do load (1, 2, 3 ou 4 dwords), evitando emitir leitura para dwords mortas no final do comando.
+2. **Paralelização dos Shaders Internos de `send-and-hash` e `compare` (`crates/victory-gpu/src/host.rs` / `shadow.rs`):**
+   - Atualizar o compute shader interno de hash/comparação de blocos de 64 KiB na GPU para operar com **64 threads em paralelo por bloco** (inspirado nos resultados do PR #1014, que reduziu `send-and-hash` de 14.0 ms para 2.5 ms e `compare` de 5.6 ms para 1.3 ms).
+3. **Expansão do `VICTORY_INDIRECT_GATHER` e Suporte a `Dispatch` > 65.535 (`crates/victory-gpu/src/draw.rs` e `indirect.rs`):**
+   - Permitir que o gather de comandos indiretos (`VICTORY_INDIRECT_GATHER=1`) continue agrupando clamps após barreiras/dispatches intermediários na mesma command list (atualmente 217 comandos por frame ficam de fora porque a lista para de agrupar no primeiro dispatch).
+   - Tratar dispatches indiretos de compute que solicitam > 65.535 grupos na dimensão X (~77.500 grupos pedidos pelo título, atualmente truncados em 65.535).
+4. **Implementação dos Métodos Faltantes de Criação de Pipeline (`slot=0x218` e `slot=0x1c8` em `crates/victory-gpu/src/device.rs`):**
+   - Analisar as assinaturas logadas em `diagnostics/timing-run-2026-11-25.txt` para `slot=0x218` (32 chamadas) e `slot=0x1c8` (8.192 chamadas), que hoje causam o descarte de ~89 draws por frame sem host pipeline. `[INCERTEZA: A semântica exata de todos os campos binários dos descritores de pipeline nos slots 0x1c8 e 0x218 do D3D12.X precisa ser verificada no código de device.rs/pipeline.rs antes da implementação]`.
+5. **Entregáveis da Fase 4:**
+   - Código em `crates/victory-shader/src/emit/lower.rs` e `crates/victory-gpu/src/{host.rs, draw.rs, indirect.rs, device.rs}`.
+   - Testes unitários e de integração em `/tests/`.
+   - Documentação em `/plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`.
+
+---
+
+### FASE 5: Iluminação Completa em Áreas Sombreadas (Ray Tracing End-to-End)
+**Objetivo:** Ativar a iluminação indireta (bounce light, probes) e sombras ray-traced de lâmpadas e sol para eliminar as áreas pretas nas sombras (`docs/fork-ray-tracing.md`).
+
+1. **Tradução e Criação de Todos os 52 Pipelines do `XboxBvhBuilder.dll` (`crates/victory-shader` e `crates/victory-gpu/src/pipeline.rs`):**
+   - Identificar os 3 programas restantes do builder (49 de 52 traduzem hoje) e os pipelines do builder que a RTX 4070 (32-lane waves) recusa.
+   - Garantir que todos os 52 programas do builder criem seus host pipelines com sucesso para satisfazer a trava de segurança *all-or-none* (`VICTORY_BVH_BUILDER=1`).
+2. **Tradução dos 5 Programas Restantes de Shadow-Mask Trace (`crates/victory-shader`):**
+   - Hoje 59 dos 64 programas de ray traversal traduzem. Diagnosticar com `victory translate` os 5 programas de shadow-mask restantes e implementar as instruções/formas de controle de fluxo faltantes.
+3. **Mapeamento Completo de Alocações no Diretório de Memória por Endereço Raw (`crates/victory-gpu/src/memory.rs`):**
+   - Atualmente, quando um shader de BVH lê um endereço raw de 40 bits cuja página de 64 KiB não está no diretório (`memory.rs`), a leitura retorna `0` e a escrita é perdida (registrando um fault apenas para o frame seguinte), o que corrompe estruturas que o `InitHeaders` / `LoadInstances` acessam indiretamente via ponteiros na memória.
+   - Conectar `memory.rs` ao registro de alocações de `xmem.rs` / `shadow.rs` para mapear proativamente toda a extensão da alocação do título antes do dispatch do builder/trace.
+4. **Validação com `VICTORY_BVH_QUARANTINE=1` e depois `VICTORY_BVH_BUILDER=1`:**
+   - Testar primeiro em modo quarentena (sem escrever de volta na memória da CPU do título) para confirmar ausência de crashes, e em seguida habilitar o ciclo completo de iluminação.
+5. **Entregáveis da Fase 5:**
+   - Código em `crates/victory-shader/src/...` e `crates/victory-gpu/src/{memory.rs, pipeline.rs, draw.rs}`.
+   - Testes de tradução e execução de shaders BVH em `/tests/`.
+   - Documentação em `/plans/documentacao/ray-tracing-e-iluminacao.md`.
+
+---
+
+### FASE 6: Consolidação de Switches Padrão, Limpeza de Código e Fechamento
+**Objetivo:** Tornar padrão (on by default) todas as otimizações comprovadas como seguras e benéficas, limpar os lints temporários do `Cargo.toml` e entregar o projeto pronto.
+
+1. **Promoção de Switches Validados para Default:**
+   - Promover os switches do conjunto Run 279+ que passaram nos testes de estabilidade e regressão visual para ficarem ativos por padrão (sem exigir dezenas de variáveis de ambiente manuais).
+2. **Higienização de Código e Lints (`Cargo.toml`):**
+   - Adicionar os comentários `// SAFETY:` nos 11 blocos `unsafe` pendentes em `victory-gpu` e reativar `undocumented_unsafe_blocks = "warn"` e os lints de estilo do Clippy.
+3. **Bateria Final de Verificação:**
+   - `cargo test --workspace --locked`
+   - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
+   - `cargo xtask policy`
+   - Teste de sessão longa no PC `i7-12700KF + RTX 4070 12GB + 32GB RAM`.
+
+---
+
+## 5. Checklist Obrigatório para Cada Tarefa / Funcionalidade (Governança)
+
+Para **toda** tarefa de criação, edição ou implementação de funcionalidade a partir deste plano:
+1. [ ] Seguir estritamente os princípios de `AGY.md` (mudanças cirúrgicas, simplicidade, verificação real).
+2. [ ] Criar o teste automatizado da funcionalidade e adicioná-lo à suíte em `/tests`.
+3. [ ] Criar a documentação técnica da funcionalidade em `/plans/documentacao/<nome-da-funcionalidade>.md`.
+4. [ ] Atualizar `README.md` e `description.md` refletindo as alterações realizadas.
+5. [ ] Executar `cargo test --workspace`, `cargo clippy --workspace --all-targets --all-features` e `cargo xtask policy`.
+6. [ ] Efetuar `git commit` (e `git push` quando aplicável) para o GitHub.

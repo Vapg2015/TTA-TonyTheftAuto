@@ -45,6 +45,25 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
 | Frame rate in the world | 8 to 10 fps in the first rooms: 97 to 104 ms a frame at about 3,850 draws, 122 ms in a heavier view (6,774 draws). 5 to 8.5 fps through the opening cutscene, by stretch (runs 271 to 273, with `VICTORY_CARD_WINDOWS_MB`). All measured with the switch set of run 253, which is off by default: `VICTORY_LEVELS_ON_DEMAND=1 VICTORY_ASYNC_SUBMIT=1 VICTORY_QUEUE2=1 VICTORY_INDIRECT_WINDOW=1 VICTORY_TEXTURE_NO_WAIT=1 VICTORY_MERGE_GAP=64 VICTORY_MERGE_RUNS=4096 VICTORY_STAGING_POOL=0 VICTORY_COPY_PLAIN=1 VICTORY_JOIN_PARTS=1 VICTORY_BACK_OWN_VIEW=1 VICTORY_INDIRECT_GATHER=1 VICTORY_CARD_REHASH_RUNS=1`. The plain defaults were last measured at 420 to 450 ms a frame and not since. It started at 3 to 6 seconds a frame |
 | Stability | no driver hang or device loss in normal runs (a hang introduced by the wave64 update was found and fixed: its barrier form for 64-lane programs is now off unless `VICTORY_WAVE_WIDE=1`) |
 
+### Phase 0 — Baseline, CI & Root Test Suite (2026-11-25)
+
+- **Root integration test suite (`/tests`) integrated into the Cargo workspace** (`victory-tests`,
+  `tests/Cargo.toml`, `tests/suite.rs`, `tests/phase0_baseline.rs`, keeping `tests/fixtures/hle-probe`
+  excluded as a standalone fixture crate) so every new feature adds tests under `/tests` executed
+  automatically by `cargo test --workspace`.
+- **Fixed multithreaded WARP race in `indirect::tests::warp_budget_saturates_without_wraparound_and_preserves_draw_fields`**
+  (`crates/victory-gpu/src/indirect.rs`): `RECORDS = 128` dispatches two 64-lane groups that acquire
+  the shared atomic budget in arbitrary D3D12/WARP group order; the test now accepts the winning
+  group's first two real draws (`[1, 2]` for group 0 or `[64, 65]` for group 1) while preserving all
+  saturation, zeroing, and trailing-field assertions.
+- **Trimmed `diagnostics/timing-run-2026-11-25.txt`** from 3.31 MB to 373 KB (under the 512 KiB
+  asset-policy cap in `xtask/src/policy.rs`), preserving the full startup header and the final 1,200
+  lines of steady-state world timing metrics so `cargo xtask policy` and `repository_passes_policy`
+  pass cleanly.
+- **Cleared all 11 Clippy warnings in `crates/victory-gpu`** across both default and `--all-features`
+  builds (`resource.rs`, `fpsbox.rs`, `draw.rs`, `pipeline/library.rs`, `queue.rs`, `shadow.rs`,
+  `watch.rs`, `indirect.rs`).
+
 ### Newest (2026-11-25, night UTC)
 
 **Small buffers into the card's memory: about 18 ms of card time a frame gone, 5 ms of frame so far.**
