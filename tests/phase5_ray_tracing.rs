@@ -6,7 +6,8 @@
 #[cfg(windows)]
 use victory_gpu::{
     DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES, DEFAULT_PREMAP_MIB, allocation_extent,
-    has_commit_headroom, plan_premap_cells, title_memory_alloc, title_memory_free,
+    code_stores_raw_memory, has_commit_headroom, plan_premap_cells, title_memory_alloc,
+    title_memory_free,
 };
 use victory_shader::emit::{
     MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_VIEW_ADDRESSES,
@@ -32,12 +33,14 @@ fn ray_tracing_root_srv_slots_are_distinct_and_non_overlapping() {
 fn raw_memory_premap_covers_full_bvh_allocation_and_bounds_large_pools() {
     const MIB: u64 = 1 << 20;
     assert_eq!(DEFAULT_PREMAP_MIB, 8);
-    assert_eq!(DEFAULT_MAX_COPIES, 256);
-    assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 1024);
+    assert_eq!(DEFAULT_MAX_COPIES, 384);
+    assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
 
-    // Commit headroom guard preserves >= 1 GiB free OS commit (0 disables).
-    assert!(has_commit_headroom(1024 * MIB, DEFAULT_COMMIT_FLOOR_MIB * MIB));
-    assert!(!has_commit_headroom(321 * MIB, DEFAULT_COMMIT_FLOOR_MIB * MIB));
+    // Commit headroom guard preserves >= 256 MiB free OS commit without starving
+    // under Windows' ~550 MiB dynamic-pagefile cushion (0 disables).
+    assert!(has_commit_headroom(552 * MIB, DEFAULT_COMMIT_FLOOR_MIB * MIB));
+    assert!(has_commit_headroom(256 * MIB, DEFAULT_COMMIT_FLOOR_MIB * MIB));
+    assert!(!has_commit_headroom(128 * MIB, DEFAULT_COMMIT_FLOOR_MIB * MIB));
     assert!(has_commit_headroom(0, 0));
 
     // 1) An 8 MiB BVH structure allocation fits within the 8 MiB default cap:
@@ -103,4 +106,39 @@ fn raw_memory_premap_clamps_directory_upper_bound_and_supports_legacy_mode() {
         plan_premap_cells(addr, Some((0x12_0000_0000, 64 * MIB)), 0),
         vec![0x12_0080_0000, 0x12_00c0_0000]
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn raw_memory_store_classification_excludes_read_only_ray_traversal_shaders() {
+    fn encode(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    // Traversal shader: reads BVH nodes via global_load_dword, stores shadow/lighting
+    // output to a normal Mubuf UAV (`buffer_store_dword`) -> MUST NOT mark SLOT_MEMORY written.
+    let traversal = encode(&[
+        0xDC00_0000 | (0x00c << 18) | (2 << 14),
+        0x007F_0000,
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16,
+        S_ENDPGM,
+    ]);
+    assert!(!code_stores_raw_memory(&traversal));
+
+    // BVH builder shader: writes nodes via global_store_dword -> MUST mark SLOT_MEMORY written.
+    let builder_store = encode(&[
+        0xDC00_0000 | (0x01c << 18) | (2 << 14),
+        0x007F_0000,
+        S_ENDPGM,
+    ]);
+    assert!(code_stores_raw_memory(&builder_store));
+
+    // BVH builder atomic: global_atomic_add -> MUST mark SLOT_MEMORY written.
+    let builder_atomic = encode(&[
+        0xDC00_0000 | (0x032 << 18) | (2 << 14),
+        0x007F_0000,
+        S_ENDPGM,
+    ]);
+    assert!(code_stores_raw_memory(&builder_atomic));
 }

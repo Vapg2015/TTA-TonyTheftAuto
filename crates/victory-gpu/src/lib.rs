@@ -101,6 +101,8 @@ pub use memory::{
     has_commit_headroom, plan_premap_cells, title_memory_alloc, title_memory_free,
 };
 #[cfg(windows)]
+pub use pipeline::code_stores_raw_memory;
+#[cfg(windows)]
 pub use watch::{
     ABSENT_EVENT_ONLY, absent_note_valid, parse_absent_ms, title_memory_committed,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,

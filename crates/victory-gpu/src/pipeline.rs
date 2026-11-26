@@ -132,6 +132,12 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Whether the shader's code can store or perform atomics through raw
+    /// 40-bit title memory (`SLOT_MEMORY`, [`code_stores_raw_memory`]).
+    /// Read-only ray-traversal shaders (`image_bvh*` storing only to output
+    /// `Mubuf`/`Mimg` views) keep this `false` so they never mark all
+    /// `memory.rs` windows GPU-written.
+    pub(crate) memory_stores: bool,
 }
 
 #[cfg(windows)]
@@ -190,6 +196,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
+    let memory_stores =
+        programs.is_empty() || programs.iter().any(|p| code_stores_raw_memory(&p.code));
     let used = programs
         .into_iter()
         .find(|p| {
@@ -200,7 +208,12 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Ok(Translated { host, used, stores })
+    Ok(Translated {
+        host,
+        used,
+        stores,
+        memory_stores,
+    })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -255,6 +268,13 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
+/// Whether `VICTORY_BVH_QUARANTINE=1` is active globally for this process.
+#[cfg(windows)]
+pub(crate) fn quarantine_active() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
 /// stays in the host's copies and is not copied back into title memory. A
 /// check for a first run of the whole builder: a stage that stores where
@@ -265,8 +285,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// memory when the title writes them.
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    is_builder(this) && quarantine_active()
 }
 
 #[cfg(windows)]
@@ -426,6 +445,78 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
             _ => false,
         }
     })
+}
+
+/// Whether console GFX10 bytecode can write through raw 40-bit title memory
+/// (`SLOT_MEMORY`): `Encoding::Global`, `Encoding::Flat`, or `Encoding::Smem`
+/// stores/atomics (excluding scratch), or unknown/indirect control flow.
+/// Ray-traversal shaders (`image_bvh*`) only read `SLOT_MEMORY` and store
+/// outputs via `Mubuf`/`Mtbuf`/`Mimg`, so they return `false` and avoid
+/// triggering full-directory copy-back across all `memory.rs` windows.
+#[cfg(windows)]
+pub fn code_stores_raw_memory(code: &[u8]) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(insts) = decode(code) else {
+        return true;
+    };
+    insts.iter().any(|i| {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Smem | Encoding::Flat | Encoding::Global => name.is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            }),
+            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+            _ => false,
+        }
+    })
+}
+
+#[cfg(all(test, windows))]
+mod raw_memory_store_tests {
+    use super::code_stores_raw_memory;
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn distinguishes_raw_memory_stores_from_buffer_stores_and_global_loads() {
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        // Ray-traversal shader pattern: global_load_dword + buffer_store_dword -> reads raw
+        // memory, stores only to normal Mubuf output, so raw memory is NOT written.
+        let global_load = [0xDC00_0000 | (0x00c << 18) | (2 << 14), 0x007F_0000];
+        let mubuf_store = [0x38 << 26 | 0x1C << 18, 0x80 << 24 | 2 << 16];
+        let traversal = bytes(&[
+            global_load[0],
+            global_load[1],
+            mubuf_store[0],
+            mubuf_store[1],
+            S_ENDPGM,
+        ]);
+        assert!(!code_stores_raw_memory(&traversal));
+
+        // Scratch store (seg = 1) does not reach raw title memory.
+        let scratch_store = [0xDC00_0000 | (0x01c << 18) | (1 << 14), 0x007F_0000];
+        assert!(!code_stores_raw_memory(&bytes(&[
+            scratch_store[0],
+            scratch_store[1],
+            S_ENDPGM,
+        ])));
+
+        // Builder shader patterns: global_store_dword and global_atomic_add MUST report true.
+        let global_store = [0xDC00_0000 | (0x01c << 18) | (2 << 14), 0x007F_0000];
+        assert!(code_stores_raw_memory(&bytes(&[
+            global_store[0],
+            global_store[1],
+            S_ENDPGM,
+        ])));
+        let global_atomic = [0xDC00_0000 | (0x032 << 18) | (2 << 14), 0x007F_0000];
+        assert!(code_stores_raw_memory(&bytes(&[
+            global_atomic[0],
+            global_atomic[1],
+            S_ENDPGM,
+        ])));
+    }
 }
 
 #[repr(C)]

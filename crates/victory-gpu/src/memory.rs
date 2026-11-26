@@ -59,16 +59,20 @@ use crate::shadow::Shadow;
 const COPIES: u32 = 1023;
 /// Default soft cap on numbered raw-memory copies (`VICTORY_MEMORY_MAX_COPIES`,
 /// clamped to `1..=COPIES`): bounds permanent non-evictable 4 MiB loose
-/// windows to ~1 GiB on 32 GB hosts instead of up to 4 GiB.
-pub const DEFAULT_MAX_COPIES: u32 = 256;
+/// windows to ~1.5 GiB on 32 GB hosts instead of up to 4 GiB, while leaving
+/// ample room above the ~185 copies observed in the prologue so the BVH builder
+/// is never starved mid-build.
+pub const DEFAULT_MAX_COPIES: u32 = 384;
 /// Minimum Windows system commit headroom (in MiB) kept free before `memory.rs`
 /// allocates new raw-memory copies (`VICTORY_MEMORY_COMMIT_FLOOR_MB`; `0`
-/// disables). Prevents BVH raw-memory bursts from exhausting the OS commit
-/// limit and crashing title `VirtualAlloc` / `XMemVirtualAlloc` calls.
-pub const DEFAULT_COMMIT_FLOOR_MIB: u64 = 1024;
+/// disables). Sized below Windows' system-managed pagefile idle cushion
+/// (~500-1000 MiB) so normal runs do not starve `memory.rs` at `copies=0`,
+/// while still acting as a hard brake before OS commit hits 0 MiB.
+pub const DEFAULT_COMMIT_FLOOR_MIB: u64 = 256;
 /// Maximum new raw-memory copies allocated from GPU fault readbacks in a
-/// single frame so quarantine / zero-pointer fault bursts cannot spike commit.
-const MAX_FAULT_COPIES_PER_FRAME: usize = 16;
+/// single frame: fast enough to converge ~89 indirect-pointer pages within 2
+/// frames while capping sudden fault spikes.
+const MAX_FAULT_COPIES_PER_FRAME: usize = 64;
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -718,12 +722,12 @@ mod tests {
     fn commit_headroom_guard_respects_floor_and_zero_disable() {
         let floor = DEFAULT_COMMIT_FLOOR_MIB * MIB;
         assert_eq!(DEFAULT_PREMAP_MIB, 8);
-        assert_eq!(DEFAULT_MAX_COPIES, 256);
-        assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 1024);
+        assert_eq!(DEFAULT_MAX_COPIES, 384);
+        assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
         assert!(has_commit_headroom(floor, floor));
-        assert!(has_commit_headroom(floor + 1, floor));
+        assert!(has_commit_headroom(552 * MIB, floor));
         assert!(!has_commit_headroom(floor - 1, floor));
-        assert!(!has_commit_headroom(321 * MIB, floor));
+        assert!(!has_commit_headroom(128 * MIB, floor));
         assert!(has_commit_headroom(0, 0));
     }
 }
