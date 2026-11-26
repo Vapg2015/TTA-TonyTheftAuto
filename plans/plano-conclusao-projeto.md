@@ -145,9 +145,9 @@ flowchart TD
 2. **Orçamento Cumulativo e Suavização de Upload de Texturas (`crates/victory-gpu/src/{draw.rs, lib.rs}`) — [CONCLUÍDO E VERIFICADO AO VIVO]:**
    - Adicionado acumulador de tempo por frame `SPENT_US` em `heap_textures` e suavização opt-in `VICTORY_TEXTURE_SMOOTH_MS=<ms>` (`texture_stage_budget`), preservando sempre o catchup `3×` de backlogs de entrada de cena (`due_len >= 1024`).
 3. **Entregáveis e Métricas ao Vivo da Fase 3 — [CONCLUÍDOS]:**
-   - 2 sessões reais (~17,5 min, 0 crashes/device losses): frames longos reduzidos de **407,8–472,8 ms** para **269,2–304,5 ms (-25% a -43%)**, locks `remapping` em **-80%** (`662–773 -> 133–137`/frame) e frames usuais em **102,6–103,1 ms** (`submit 81,4–82,6 ms`). `[INCERTEZA: rostos intermitentemente pretos/com pontos coloridos ainda observados entre sessões, alinhados ao bug intermitente do upstream + pressão de VRAM + VICTORY_PAGE_WRITES=guards.]`
+   - 3 sessões reais (~26 min, 0 crashes/device losses): frames longos reduzidos de **407,8–472,8 ms** para **269,2–317,8 ms (-22% a -43%)**, locks `remapping` em **-83% a -85%** (`662–773 -> 112,4`/frame, espera máx. `3,8 ms`) e frames usuais em **94,7–103,1 ms** (`submit 77,3–82,6 ms`). Na Rodada 3, `VICTORY_PAGE_WRITES=1` reenviou `15.098` slots pós-escrita DirectStorage (`tex=7,0 ms`, `145.623` texturas enviadas) e eliminou os rostos pretos (`[INCERTEZA: pontos coloridos pontuais permaneceram em 2 rostos isolados sob alta rotatividade de VRAM]`).
    - 4 testes unitários (`xmem`, `inplace`, `draw`) + 2 testes de integração em `tests/phase3_streaming_and_xmem.rs` (**624 passed, 0 failed, 12 ignored**).
-   - Documentação completa com resultados das 2 sessões em `plans/documentacao/otimizacao-streaming-xmem.md`.
+   - Documentação completa com resultados das 3 sessões em `plans/documentacao/otimizacao-streaming-xmem.md`.
 
 ---
 

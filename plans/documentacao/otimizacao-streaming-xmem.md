@@ -76,22 +76,23 @@ Nas sessões reais da Fase 2 com cache de shaders e biblioteca de pipelines D3D1
 
 ## 4. Resultados Empíricos ao Vivo (i7-12700KF + RTX 4070 12 GB)
 
-Executadas **2 sessões reais (~17,5 min totais, 0 crashes, 0 panics, 0 perdas de dispositivo)** comparadas diretamente ao baseline da Fase 2 (`pages4` / `pages5`):
+Executadas **3 sessões reais (~26 min totais, 0 crashes, 0 panics, 0 perdas de dispositivo)** comparadas diretamente ao baseline da Fase 2 (`pages4` / `pages5`):
 
-| Métrica (mundo 3D, `>= 500` draws) | Fase 2 (`pages4` / `pages5`) | Fase 3 Rodada 1 (`COALESCE=OFF` / `ON`, `SMOOTH=24`) | Fase 3 Rodada 2 (`COALESCE=0`, pós-fix remap & backlog) |
-|---|---:|---:|---:|
-| **Frames longos (média)** | 472,8 ms / 407,8 ms | **269,2 ms** (`OFF`) / 298,8 ms (`ON`) | **304,5 ms (-25% a -36%)** |
-| **Remapping nos longos (média)** | 232,8 ms / 194,3 ms | **129,6 ms** (`OFF`) / 134,8 ms (`ON`) | **162,9 ms (-16% a -30%)** |
-| **Chamadas de lock `remapping`/frame** | 662,1 / 773,0 | **137,3** (`OFF`) / 145,2 (`ON`) | **133,4 (-80% a -83%)** |
-| **Frames usuais (média / submit)** | 117,8–125,2 ms (94,6–101,7 ms) | **102,6 ms (81,4 ms)** (`OFF`) | **103,1 ms (82,6 ms)** |
-| **Texturas enviadas / `passed unmapped`** | 86.132 / 19.517 (`pages4`) | 84.230 / 31.651 *(estrangulado + corrida)* | **92.750 / 14.847** *(restaurado)* |
-| **Avisos `os error 487` / fallbacks** | 0 | 0 (`OFF`) / **63 (`ON`)** | **0** |
+| Métrica (mundo 3D, `>= 500` draws) | Fase 2 (`pages4` / `pages5`) | Rodada 1 (`COALESCE=OFF` / `ON`, `SMOOTH=24`) | Rodada 2 (`COALESCE=0`, pós-fix) | Rodada 3 (`b1d72f7` 64-pág + `VICTORY_PAGE_WRITES=1`) |
+|---|---:|---:|---:|---:|
+| **Frames usuais (média / submit)** | 117,8–125,2 ms (94,6–101,7 ms) | 102,6 ms (81,4 ms) (`OFF`) | 103,1 ms (82,6 ms) | **94,7 ms (77,3 ms)** |
+| **Frames longos (média)** | 472,8 ms / 407,8 ms | **269,2 ms** (`OFF`) / 298,8 ms (`ON`) | **304,5 ms** | **317,8 ms (-22% a -33%)** |
+| **Chamadas de lock `remapping`/frame** | 662,1 / 773,0 | 137,3 (`OFF`) / 145,2 (`ON`) | 133,4 | **112,4 (-83% a -85%)** |
+| **Espera máx. `remapping` por leitores** | 6,4–13,3 ms | 4,4 ms (`OFF`) / 5,4 ms (`ON`) | 7,1 ms | **3,8 ms** |
+| **Texturas enviadas / `passed unmapped`** | 86.132 / 19.517 (`pages4`) | 84.230 / 31.651 | 92.750 / 14.847 | **145.623 (66,3 GB) / 11.263** |
+| **Slots pós-escrita DirectStorage** | 5.456 *(deixados como estavam)* | 12.048 *(deixados como estavam)* | 11.620 *(deixados como estavam)* | **15.098 reenviados (0 MB extra VRAM)** |
+| **Avisos `os error 487` / crashes** | 0 / 0 | 0 (`OFF`), **63 (`ON`)** / 0 | **0 / 0** | **0 / 0** |
 
 ### Descobertas Empíricas Principais
-1. **Batching + `HashSet` $O(1)$ + Views Persistentes + `exact_single` (1 pág/view)** entregou queda consistente de **-25% a -43%** nos frames longos de streaming, **-80%** nas aquisições de lock `remapping`, **-15 ms** nos frames usuais (`118–125 ms -> 103 ms`, submit `95–102 ms -> 82 ms`) e **0 avisos `os error 487`**.
+1. **Batching + `HashSet` $O(1)$ + Views Persistentes + `exact_single` (1 pág/view)** entregou queda consistente de **-22% a -43%** nos frames longos de streaming, **-83% a -85%** nas aquisições de lock `remapping` (`662–773 -> 112,4`/frame), espera máxima por leitores reduzida para **3,8 ms** (`BATCH_CHUNK_PAGES = 64`), melhora nos frames usuais (`118–125 ms -> 94,7–103,1 ms`, submit `95–102 ms -> 77,3–82,6 ms`) e **0 avisos `os error 487`**.
 2. **`VICTORY_REMAP_COALESCE=ON` (multi-página) foi descartado como padrão:** no mesmo teste A/B de 20 s, foi mais lento (`298,8` vs `269,2 ms`; `Remap` `134,8` vs `129,6 ms`), gerou **63** fallbacks `os error 487` em fronteiras de reservas distintas e elevou em **+22%** os faults de página ausente em `plaincopy` (`12,09 -> 14,74`/frame) porque `UnmapViewOfFile2` desmapeia temporariamente texturas vizinhas da mesma view.
-3. **Correção da notificação pós-`MapViewOfFile3` e do backlog `texture_stage_budget`:** reduziu `passed over unmapped` pela metade (`31.651 -> 14.847`) e restaurou o carregamento rápido de paredes e roupas (`92.750` texturas enviadas, `6.700–7.888` na fila).
-4. **Endurecimento pós-Rodada 2:** `BATCH_CHUNK_PAGES` reduzido de `512` para `64` (limitando o lock `MAPPING.write()` contra picos de 49–84 ms/chamada), unmap→map imediato por página no modo padrão (janela de ~20 µs em vez de dezenas de ms) e remoção do skip de *no-op* `Some -> Some`.
+3. **Correção da notificação pós-`MapViewOfFile3` e do backlog `texture_stage_budget`:** reduziu `passed over unmapped` de `31.651` para `11.263` e restaurou o carregamento rápido de paredes e roupas.
+4. **Descoberta da Rodada 3 (`VICTORY_PAGE_WRITES=1`):** com o bit 2 ativo (além do bit 1), os **15.098 slots** de texturas colocadas que haviam recebido upload antes de o DirectStorage terminar a escrita física foram reenviados (consumindo 0 MB extras de VRAM) sem penalizar `tex` nos frames usuais (`7,0 ms`), **eliminando os rostos totalmente pretos** — restando apenas pontos coloridos pontuais em 2 rostos isolados entre dezenas de rostos normais.
 
 ---
 
@@ -116,4 +117,4 @@ Executadas **2 sessões reais (~17,5 min totais, 0 crashes, 0 panics, 0 perdas d
 
 ## 6. Pontos Abertos (`[INCERTEZA]`)
 
-- `[INCERTEZA]` Na Rodada 2 ainda foram observados rostos intermitentemente pretos ou com pontos coloridos em alguns NPCs — fenômeno já documentado no fork upstream (*"face faults come and go between launches"* em `README.md`, combinado com pressão de VRAM de `5.865` passes sem espaço em `9,83 / 10,88 GB`, `11.620` slots de texturas colocadas escritos pelo DirectStorage após o primeiro upload sob `VICTORY_PAGE_WRITES=guards`, e ausência da iluminação indireta/RT da Fase 5). O endurecimento pós-Rodada 2 (`BATCH_CHUNK_PAGES = 64` + unmap→map imediato por página + não pular `Some -> Some`) reduz em ~4.000× a janela de corrida no `xmem`, ficando a validação visual isolada (incluindo teste opcional com `VICTORY_XMEM_PERSISTENT_VIEW=0` ou `VICTORY_PAGE_WRITES=1`) registrada para verificação.
+- `[INCERTEZA]` Na Rodada 3 com `VICTORY_PAGE_WRITES=1`, os rostos totalmente pretos foram eliminados e quase todos os personagens renderizaram normalmente, restando pontos coloridos em apenas 2 rostos específicos sob alta rotatividade de VRAM (`78.284` texturas liberadas / `25.764` recriadas / `7.099` passes sem espaço em `9,66 / 10,83 GB`). A promoção de `VICTORY_PAGE_WRITES=1` para padrão será avaliada na Fase 6 (Consolidação de Defaults) junto com a investigação de artefatos pontuais restantes após a Fase 4/5.

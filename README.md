@@ -161,14 +161,15 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   passes and added opt-in `VICTORY_TEXTURE_SMOOTH_MS=<ms>` (`texture_stage_budget`) that always
   preserves `3×` room-entry backlog catchup (`due_len >= 1024`) while smoothing incremental 3D
   streaming (`due_len < 1024`, `recent_draws >= 256`).
-- **Live verification on i7-12700KF + RTX 4070 12 GB (2 runs, ~17.5 min total, 0 crashes/device
-  losses):** 3D world long frames fell from **407.8–472.8 ms** to **269.2–304.5 ms (-25% to -43%)**,
-  `remapping` lock acquisitions dropped **-80%** (`662–773 -> 133–137` calls/frame), and usual 3D
-  world frames improved from **117.8–125.2 ms** (`submit 94.6–101.7 ms`) to **102.6–103.1 ms**
-  (`submit 81.4–82.6 ms`). `[INCERTEZA: intermittent black/colored-dot NPC face artifacts were still
-  observed across launches — matching upstream's known intermittent face issue, VRAM pressure
-  (5,865 passes without room), and VICTORY_PAGE_WRITES=guards leaving 11,620 placed slots
-  un-reuploaded; Round 3 isolation check with the 64-page back-to-back hardening remains optional.]`
+- **Live verification on i7-12700KF + RTX 4070 12 GB (3 runs, ~26 min total, 0 crashes/device
+  losses):** 3D world long frames fell from **407.8–472.8 ms** to **269.2–317.8 ms (-22% to -43%)**,
+  `remapping` lock acquisitions dropped **-83% to -85%** (`662–773 -> 112.4` calls/frame, max reader
+  wait down to **3.8 ms**), and usual 3D world frames improved from **117.8–125.2 ms**
+  (`submit 94.6–101.7 ms`) to **94.7–103.1 ms** (`submit 77.3–82.6 ms`). In Round 3, pairing the
+  64-page back-to-back hardening with `VICTORY_PAGE_WRITES=1` re-queued 15,098 DirectStorage-updated
+  placed texture slots at zero VRAM cost (`tex=7.0 ms`, `145,623` textures uploaded / `11,263` passed
+  unmapped), eliminating solid-black faces (`[INCERTEZA: minor colored-dot speckles remained on 2
+  isolated NPC faces under heavy VRAM churn — 78,284 evictions / 7,099 full-VRAM passes]`).
 - **Added 6 Phase 3 tests (4 unit tests across `victory-hle` / `victory-gpu` + 2 integration tests
   in `tests/phase3_streaming_and_xmem.rs`, workspace total: 624 passed, 0 failed, 12 ignored)** and
   documented architecture, live A/B metrics, and switches in
