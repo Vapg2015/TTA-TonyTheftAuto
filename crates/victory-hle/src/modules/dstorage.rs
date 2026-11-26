@@ -396,6 +396,39 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Whether DirectStorage workers should stay on the processor's slow cores
+/// (`VICTORY_DISK_CORES=slow`).
+fn disk_cores_slow() -> bool {
+    static SLOW: OnceLock<bool> = OnceLock::new();
+    *SLOW.get_or_init(|| std::env::var_os("VICTORY_DISK_CORES").is_some_and(|v| v == "slow"))
+}
+
+/// Chooses the DirectStorage worker count for the host CPU topology.
+///
+/// - If `env_workers` (`VICTORY_DISK_WORKERS`) specifies a valid positive integer,
+///   clamps it to `1..=total_logical.max(1)`.
+/// - When `disk_cores_slow` (`VICTORY_DISK_CORES=slow`) is enabled on a hybrid
+///   CPU with at least `min_slow` (4 by default, matching Intel i7-12700KF's
+///   4 E-cores), sizes the pool 1:1 to `slow_cores` to avoid oversubscribing
+///   the E-cores with 20+ decompression workers.
+/// - Otherwise preserves the full logical processor count (at least 4).
+pub fn choose_worker_count(
+    total_logical: usize,
+    slow_cores: usize,
+    min_slow: usize,
+    disk_cores_slow: bool,
+    env_workers: Option<&str>,
+) -> usize {
+    let cap = total_logical.max(1);
+    if let Some(n) = env_workers.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        return n.clamp(1, cap);
+    }
+    if disk_cores_slow && slow_cores >= min_slow.max(1) {
+        return slow_cores.clamp(1, cap);
+    }
+    total_logical.max(4)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -425,7 +458,17 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let total = std::thread::available_parallelism().map_or(4, |n| n.get());
+        #[cfg(windows)]
+        let (slow_cores, min_slow) = (
+            victory_gpu::framelog::slow_core_count(),
+            victory_gpu::framelog::slow_cores_min(),
+        );
+        #[cfg(not(windows))]
+        let (slow_cores, min_slow) = (0, 4);
+        let env_workers = std::env::var("VICTORY_DISK_WORKERS").ok();
+        let slow = disk_cores_slow();
+        let workers = choose_worker_count(total, slow_cores, min_slow, slow, env_workers.as_deref());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -434,7 +477,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(
+            workers = started,
+            total_logical = total,
+            slow_cores,
+            disk_cores_slow = slow,
+            "dstorage: workers"
+        );
     });
     Some(scheduler)
 }
@@ -497,11 +546,8 @@ fn work(scheduler: &'static Scheduler) {
     // title's threads (`victory_gpu::framelog::keep_on_slow_cores`; off by
     // default until it is measured).
     #[cfg(windows)]
-    {
-        static SLOW: OnceLock<bool> = OnceLock::new();
-        if *SLOW.get_or_init(|| std::env::var_os("VICTORY_DISK_CORES").is_some_and(|v| v == "slow")) {
-            victory_gpu::framelog::keep_on_slow_cores("dstorage worker");
-        }
+    if disk_cores_slow() {
+        victory_gpu::framelog::keep_on_slow_cores("dstorage worker");
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -1938,5 +1984,25 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn worker_count_scales_for_i7_12700kf_slow_cores_and_env_overrides() {
+        // Intel i7-12700KF (16 P-threads + 4 E-cores = 20 logical):
+        // Default keeps all 20; VICTORY_DISK_CORES=slow sizes 1:1 to 4 E-cores.
+        assert_eq!(choose_worker_count(20, 4, 4, false, None), 20);
+        assert_eq!(choose_worker_count(20, 4, 4, true, None), 4);
+        // If min_slow is higher than available E-cores (e.g. 8), falls back to total.
+        assert_eq!(choose_worker_count(20, 4, 8, true, None), 20);
+        // Intel i7-14700KF (16 P-threads + 12 E-cores = 28 logical):
+        assert_eq!(choose_worker_count(28, 12, 4, true, None), 12);
+        // Homogeneous CPU (no slow cores): keeps full parallelism.
+        assert_eq!(choose_worker_count(16, 0, 4, true, None), 16);
+        // Explicit VICTORY_DISK_WORKERS override clamps cleanly.
+        assert_eq!(choose_worker_count(20, 4, 4, false, Some("6")), 6);
+        assert_eq!(choose_worker_count(20, 4, 4, true, Some("8")), 8);
+        assert_eq!(choose_worker_count(20, 4, 4, true, Some("99")), 20);
+        assert_eq!(choose_worker_count(20, 4, 4, true, Some("0")), 4);
+        assert_eq!(choose_worker_count(20, 4, 4, true, Some("invalid")), 4);
     }
 }

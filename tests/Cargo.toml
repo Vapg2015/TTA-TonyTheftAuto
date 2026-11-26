@@ -17,6 +17,10 @@ path = "phase0_baseline.rs"
 name = "phase1_gpu_stability"
 path = "phase1_gpu_stability.rs"
 
+[[test]]
+name = "phase2_submit_and_threads"
+path = "phase2_submit_and_threads.rs"
+
 [dependencies]
 victory-core.workspace = true
 victory-gpu.workspace = true

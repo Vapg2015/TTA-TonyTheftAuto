@@ -44,7 +44,7 @@ Para executar e testar o jogo completo, os arquivos do título devem residir **o
 ### 2.2. Arquivos de Configuração e Governança na Raiz do Projeto
 | Arquivo / Pasta | Papel no Projeto | Status |
 |-----------------|------------------|--------|
-| `victory.toml` | Configuração local (git-ignored) criada a partir de `victory.example.toml` apontando para `game_dir`, `cache_dir` e `data_dir`. | Criar localmente (não commitado) |
+| `victory.toml` | Configuração local (git-ignored) criada a partir de `victory.example.toml` apontando para `game_dir`, `cache_dir` e `data_dir`. | Configurado localmente (não commitado) |
 | `README.md` | Documentação principal e diário de progresso/runs do projeto. | Existente (atualizar a cada feature) |
 | `description.md` | Base consolidada da arquitetura, hardware alvo e estado técnico do projeto. | Criado na raiz |
 | `AGY.md` | Regras de engenharia e qualidade de código para todas as implementações. | Existente |
@@ -95,9 +95,9 @@ flowchart TD
    - **Avisos do Clippy (`victory-gpu`):** Corrigidos todos os 11 lints em `resource.rs`, `fpsbox.rs`, `draw.rs`, `pipeline/library.rs`, `queue.rs`, `shadow.rs`, `watch.rs` e `indirect.rs`.
 3. **Estruturação da Suíte de Testes Raiz (`/tests`) — [CONCLUÍDO]:**
    - Criado o pacote `victory-tests` em `tests/Cargo.toml`, `tests/suite.rs` e `tests/phase0_baseline.rs`, integrado ao workspace em `Cargo.toml`. Documentação registrada em `plans/documentacao/fase0-baseline-e-suite-de-testes.md`.
-4. **Configuração Local e Warm-up de Shaders (Pendente — quando o dump do jogo estiver disponível):**
-   - Copiar `victory.example.toml` para `victory.toml` e apontar `game_dir` para o dump no SSD de 1 TB.
-   - Executar `cargo run --release -p victory -- config` e `cargo run --release -p victory -- translate --warm all --jobs 20`.
+4. **Configuração Local e Warm-up de Shaders:**
+   - `victory.toml` configurado localmente fora do repositório e verificado com `cargo run -p victory -- config` e `cargo xtask policy`.
+   - Warm-up prévio de shaders pronto para execução com `cargo run --release -p victory -- translate --warm all --jobs 20`.
 
 ---
 
@@ -118,22 +118,22 @@ flowchart TD
 
 ---
 
-### FASE 2: Otimização da Thread de Submissão e Redução do Tráfego CPU↔GPU
+### FASE 2: Otimização da Thread de Submissão e Redução do Tráfego CPU↔GPU — [CONCLUÍDA EM CÓDIGO E TESTES]
 **Objetivo:** Reduzir o tempo da thread de submissão (atualmente o principal limitador de frame em ~78–83 ms/frame nas primeiras salas, deixando a RTX 4070 ociosa de 12 a 40 ms por frame).
 
-1. **Eliminação do Copy-Back Desnecessário (`crates/victory-gpu/src/shadow.rs`, `host.rs`, `backreads.rs`):**
-   - Hoje, 42 a 70 MB por frame (497 GB em 49 minutos) são copiados da GPU para a memória do título, embora **apenas 0.19%** das escritas sejam lidas pela CPU do título.
-   - Implementar filtro de copy-back seletivo: buffers em VRAM que a CPU nunca lê permanecem apenas na VRAM (ou têm suas páginas protegidas com guard de leitura / lista de exclusão baseada em histórico de leitura da CPU), realizando o fetch/copy-back apenas para os buffers que a CPU do título efetivamente acessa.
-2. **Cache de Blocos Não Mapeados Baseado em Eventos (`VICTORY_ABSENT_ONCE` em `crates/victory-gpu/src/watch.rs`):**
-   - Substituir a expiração fixa de 100 ms (que é menor que a duração de um frame longo e ainda deixa passar 50–60% das 690.000 chamadas `VirtualQuery`) por invalidação explícita disparada quando `xmem` mapeia uma nova região (`title_memory_remapped` / `XMemVirtualAlloc` / `XMemMapPhysicalPages`).
-   - Meta: Cortar os ~44 ms/frame gastos em `VirtualQuery` de blocos ausentes em cenas abertas para perto de **0 ms**.
-3. **Ajuste Fino de Threads para o Intel i7-12700KF (`crates/victory-gpu/src/spread.rs` e `crates/victory-hle/src/modules/dstorage.rs`):**
-   - No i7-12700KF temos **16 threads em P-cores** e **4 threads em E-cores** (vs 12 E-cores no i7-14700KF).
-   - Validar o comportamento de `VICTORY_FAST_CORES` (mantendo render, recording, submit e copy-back nos 16 P-threads) e dimensionar o pool de workers do DirectStorage (`VICTORY_DISK_CORES`) para não disputar P-cores com as threads de gravação D3D12 durante frames de streaming.
-4. **Entregáveis da Fase 2:**
-   - Código em `crates/victory-gpu/src/{watch.rs, shadow.rs, host.rs, spread.rs}` e `crates/victory-hle/src/modules/dstorage.rs`.
-   - Testes na pasta `/tests/`.
-   - Documentação em `/plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
+1. **Eliminação do Copy-Back Desnecessário (`crates/victory-gpu/src/{shadow.rs, host.rs, backreads.rs, inplace.rs}`) — [CONCLUÍDO]:**
+   - `backreads.rs` habilitado em todos os builds Windows com máquina de estados `SelectiveDecision` (`VICTORY_SELECTIVE_BACK=1|alt`) baseada em observação limpa de working-set sobre views próprias (`VirtualUnlock` + `QueryWorkingSetEx`).
+   - Buffers card-resident não sobrepostos (`>= 64 KiB`, configurável via `VICTORY_SELECTIVE_BACK_MIN_KB`) que completam 32 observações limpas em 16 frames distintos promovem a `GpuOnly` e pulam o copy-back em `Shadow::gpu_writes()`, com rebaixamento imediato em escrita CPU (`copy_stale`), leitura da camada (`touched`), sobreposição (`register`) ou sentinela de working-set (`line`).
+2. **Cache de Blocos Não Mapeados Baseado em Eventos (`VICTORY_ABSENT_ONCE` em `crates/victory-gpu/src/watch.rs` e `xmem.rs`) — [CONCLUÍDO]:**
+   - Substituído o TTL fixo de `100 ms` por invalidação orientada a eventos (`ABSENT_EVENT_ONLY`, com `VICTORY_ABSENT_MS=1..=60000` como fallback opcional), gravação da nota inicial em `protect_here` e novo hook `title_memory_committed(at, len)` disparado por `XMemVirtualAlloc(..., MEM_COMMIT)` sem poluir `g.viewed`.
+3. **Ajuste Fino de Threads para o Intel i7-12700KF (`crates/victory-gpu/src/{framelog.rs, spread.rs}` e `crates/victory-hle/src/modules/dstorage.rs`) — [CONCLUÍDO]:**
+   - Piso de E-cores (`VICTORY_SLOW_CORES_MIN`) reduzido de 8 para **4** em `framelog.rs`, destravando `VICTORY_DISK_CORES=slow` na topologia 8P/16T + 4E do i7-12700KF.
+   - `dstorage::choose_worker_count` dimensiona o pool 1:1 para os 4 E-cores quando `VICTORY_DISK_CORES=slow` está ativo (com override explícito `VICTORY_DISK_WORKERS=<N>`).
+4. **Entregáveis da Fase 2 — [CONCLUÍDOS]:**
+   - Código em `crates/victory-gpu/src/{watch.rs, backreads.rs, shadow.rs, host.rs, inplace.rs, framelog.rs, spread.rs, lib.rs}` e `crates/victory-hle/src/modules/{dstorage.rs, xmem.rs}`.
+   - 7 testes unitários nos crates + 3 testes de integração em `tests/phase2_submit_and_threads.rs` (`612 passed, 0 failed, 12 ignored`).
+   - Documentação em `plans/documentacao/otimizacao-submit-thread-e-copyback.md`.
+   - `[INCERTEZA]` Medição empírica de ganho em ms/frame e confirmação visual com `VICTORY_SELECTIVE_BACK=alt` em gameplay ao vivo no PC alvo pendentes de execução.
 
 ---
 

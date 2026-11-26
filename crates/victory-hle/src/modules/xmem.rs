@@ -153,6 +153,11 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if !at.is_null() && size > 0 && kind & MEM_COMMIT != 0 {
+        // Invalidate any cached absent-block notes covering newly committed
+        // title memory without marking private memory as a section view.
+        victory_gpu::title_memory_committed(at as usize, size);
+    }
     if base.is_null() {
         tracing::debug!(
             size,

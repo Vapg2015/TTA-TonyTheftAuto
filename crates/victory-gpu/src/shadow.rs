@@ -80,6 +80,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Shared adaptive selective copy-back policy (`crate::backreads`):
+    /// `0 = Observing`, `1 = GpuOnly`, `2 = AlwaysCopyBack`.
+    back_policy: Arc<AtomicU8>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2376,6 +2379,7 @@ impl Drop for Shadow {
             WINDOW_CARD_BYTES.fetch_sub(self.uploaded, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
+            crate::backreads::unregister_selective(self.id);
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -2753,6 +2757,7 @@ impl Shadow {
             window: false,
             uploaded: 0,
             place: None,
+            back_policy: Arc::new(AtomicU8::new(crate::backreads::POLICY_ALWAYS_COPY_BACK)),
         }
     }
 
@@ -2782,6 +2787,12 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        if crate::backreads::selective_active()
+            && self.back_policy.load(Ordering::Relaxed) == crate::backreads::POLICY_GPU_ONLY
+        {
+            crate::backreads::note_skipped(len);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -3048,10 +3059,8 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         // Who touched the page since its last store is looked at before our
-        // own read of it (`VICTORY_BACK_READS`): counted only.
-        #[cfg(feature = "diagnostics")]
+        // own read of it (`VICTORY_BACK_READS` / `VICTORY_SELECTIVE_BACK`).
         let _reads_as = crate::backreads::reading_as(crate::backreads::MERGE, self.id);
-        #[cfg(feature = "diagnostics")]
         crate::backreads::before(start + at);
         // Title memory not there: looked at again when the next flight
         // that declared the range lands (the snapshot stays as it is).
@@ -3066,14 +3075,12 @@ impl Shadow {
         }
         crate::host::shaders_write(start + at, &title[..]);
         if self.put_back_own(start + at, &title[..]) {
-            #[cfg(feature = "diagnostics")]
             crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true);
             return n;
         }
         crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "pc relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        #[cfg(feature = "diagnostics")]
         crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false);
         n
     }
@@ -3350,7 +3357,6 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
-        #[cfg(feature = "diagnostics")]
         let _reads_as = crate::backreads::reading_as(crate::backreads::UNDER, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -3603,6 +3609,14 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if *at == 0 || write > *at {
+                if *at != 0
+                    && write > *at
+                    && self.back_policy.load(Ordering::Relaxed) != crate::backreads::POLICY_ALWAYS_COPY_BACK
+                {
+                    self.back_policy
+                        .store(crate::backreads::POLICY_ALWAYS_COPY_BACK, Ordering::Release);
+                    crate::backreads::demote_selective(self.id, crate::backreads::DemoteReason::CpuWrite);
+                }
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -3623,7 +3637,6 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
-        #[cfg(feature = "diagnostics")]
         let _reads_as = crate::backreads::reading_as(crate::backreads::REFRESH, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
@@ -3920,10 +3933,8 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         // Who touched the page since its last store is looked at before our
-        // own read of it (`VICTORY_BACK_READS`): counted only.
-        #[cfg(feature = "diagnostics")]
+        // own read of it (`VICTORY_BACK_READS` / `VICTORY_SELECTIVE_BACK`).
         let _reads_as = crate::backreads::reading_as(crate::backreads::MERGE, self.id);
-        #[cfg(feature = "diagnostics")]
         crate::backreads::before(start + at);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         // The stretch as read: what the card did not change is the
@@ -3941,14 +3952,12 @@ impl Shadow {
         }
         crate::host::shaders_write(start + at, &title[..]);
         if self.put_back_own(start + at, &title[..]) {
-            #[cfg(feature = "diagnostics")]
             crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true);
             return n;
         }
         crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        #[cfg(feature = "diagnostics")]
         crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false);
         n
     }
@@ -3968,13 +3977,31 @@ fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
+    let end = start.saturating_add(len);
+    let demote: Vec<u64> = {
+        let mut map = buffers();
+        let ids = if crate::backreads::selective_enabled() && len > 0 {
+            map.range(..(end, usize::MAX))
+                .rev()
+                .take(256)
+                .filter(|(k, e)| **k != (start, resource) && e.end > start)
+                .filter_map(|(_, e)| e.shadow.as_ref().filter(|s| s.card.is_some()).map(|s| s.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        map.insert(
+            (start, resource),
+            Entry {
+                end,
+                shadow: None,
+            },
+        );
+        ids
+    };
+    for id in demote {
+        crate::backreads::demote_selective(id, crate::backreads::DemoteReason::Overlap);
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
@@ -4138,10 +4165,28 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
+        let is_card = shadow.card.is_some();
+        if is_card {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
-        entry.shadow = Some(shadow);
+        entry.shadow = Some(shadow.clone());
+        if is_card && crate::backreads::selective_enabled() {
+            let end = key.0.saturating_add(len);
+            let overlapping = map
+                .range(..(end, usize::MAX))
+                .rev()
+                .take(256)
+                .any(|(other_key, other_entry)| *other_key != key && other_entry.end > key.0);
+            drop(map);
+            crate::backreads::register_selective(
+                shadow.id,
+                shadow.start,
+                shadow.len,
+                shadow.back_policy.clone(),
+                overlapping,
+            );
+        }
+        return Some(shadow);
     }
     entry.shadow.clone()
 }

@@ -1,7 +1,7 @@
 # Descrição Técnica e Estado Atual do Projeto (`TTA-TonyTheftAuto` / `VIctory Fork`)
 
-> **Última atualização:** 2026-11-25  
-> **Base de código analisada:** Commit `d827419` (Run 279)  
+> **Última atualização:** 2026-11-26  
+> **Base de código analisada:** Commit `0935cf8` + Fase 2 (Run 279 base)  
 > **Propósito deste documento:** Servir como base de conhecimento técnico permanente para todas as sessões futuras de engenharia de porting, otimização e correção de bugs.
 
 ---
@@ -135,9 +135,11 @@ Para atingir o objetivo final do projeto (**mundo renderizado corretamente, com 
   3. No módulo `crates/victory-gpu/src/memory.rs`, acessos por endereço raw a páginas de memória do título que ainda não possuem cópia registrada no diretório retornam 0 (leituras) ou são descartados (escritas) no frame atual, só criando a cópia para o próximo frame via buffer de `faults`. É necessário pré-mapear toda a extensão da alocação do título em torno dos ponteiros conhecidos.
 
 ### 6.2. Gargalo da Thread de Submissão e Copy-Back Desnecessário (`victory-gpu`)
-- **Desperdício massivo no Copy-Back (`VICTORY_BACK_READS`):** No Run 277, foram copiados **497 GB** da GPU de volta para a memória do título em 49 minutos (~42 a 70 MB por frame). A instrumentação provou que das 438.000 escritas analisadas, **60%** nunca foram tocadas antes da próxima escrita, **36%** foram lidas apenas pelo próprio refresh da camada, **3.8%** foram sobrescritas pela CPU do título e **apenas 0.19%** foram potencialmente lidas pela CPU do jogo. Implementar rastreamento seletivo (lazy copy-back sob demanda via guard page de leitura ou lista de buffers realmente lidos pela CPU) eliminará quase todo o tráfego de copy-back e o tempo de comparação na CPU/GPU.
-- **Consultas `VirtualQuery` em blocos não mapeados (`VICTORY_ABSENT_ONCE`):** Em cenas externas, a thread de submissão gastava **44 ms/frame** perguntando ao Windows sobre blocos sabidamente não mapeados (~690.000 chamadas em 20s). O cache atual de `100 ms` expira antes mesmo de um frame longo terminar; vincular a invalidação aos eventos reais de mapeamento (`title_memory_remapped`) em vez de um TTL fixo de 100 ms eliminará esse custo.
-- **Overhead das listas `send-and-hash` e `compare` na GPU:** Mesmo com `VICTORY_CARD_HASH_LEN=1`, o hashing na GPU ainda consome ~17–23 ms do tempo de GPU. A paralelização do shader de hash/compare para 64 threads por peça (como proposto no PR #1014 upstream) pode reduzir esse custo para ~2–4 ms.
+- **Desperdício massivo no Copy-Back (`VICTORY_BACK_READS` → `VICTORY_SELECTIVE_BACK`):** No Run 277, foram copiados **497 GB** da GPU de volta para a memória do título em 49 minutos (~42 a 70 MB por frame), com apenas **0,19%** potencialmente lidos pela CPU do título. **Implementado na Fase 2 (`plans/documentacao/otimizacao-submit-thread-e-copyback.md`):** `backreads.rs` foi liberado em todos os builds Windows com o rastreador adaptativo `VICTORY_SELECTIVE_BACK=1|alt` (`SelectiveDecision` / `BackPolicy`), promovendo buffers card-resident não sobrepostos (`>= 64 KiB`) após 32 observações limpas em 16 frames distintos e saltando o copy-back em `Shadow::gpu_writes()` com rebaixamento imediato em escrita CPU, leitura da camada, sobreposição ou sentinela de working-set.
+- **Consultas `VirtualQuery` em blocos não mapeados (`VICTORY_ABSENT_ONCE`):** Em cenas externas, a thread de submissão gastava **44 ms/frame** (~690.000 chamadas em 20s) porque o TTL fixo de `100 ms` expirava dentro de frames longos. **Implementado na Fase 2:** `VICTORY_ABSENT_ONCE=1|event` agora opera orientado a eventos (`ABSENT_EVENT_ONLY`, com `VICTORY_ABSENT_MS` opcional como fallback TTL), registra a nota já em `protect_here` e invalida via `title_memory_remapped`, `title_memory_written`, `writing()` e o novo hook `title_memory_committed` chamado em `XMemVirtualAlloc(..., MEM_COMMIT)` sem poluir `g.viewed`.
+- **Afinidade híbrida e DirectStorage para Intel i7-12700KF (8P/16T + 4E):** **Implementado na Fase 2:** piso `VICTORY_SLOW_CORES_MIN` reduzido de 8 para **4** em `framelog.rs` e dimensionamento 1:1 do pool DirectStorage para os E-cores (`4` workers em `VICTORY_DISK_CORES=slow`, com override `VICTORY_DISK_WORKERS`) em `dstorage.rs`.
+- **Overhead das listas `send-and-hash` e `compare` na GPU:** Mesmo com `VICTORY_CARD_HASH_LEN=1`, o hashing na GPU ainda consome ~17–23 ms do tempo de GPU (previsto para a Fase 4: paralelização para 64 threads por peça).
+- `[INCERTEZA]` O ganho real em ms/frame de `VICTORY_ABSENT_ONCE=1`, `VICTORY_SELECTIVE_BACK=1|alt` e `VICTORY_DISK_CORES=slow` ainda precisa ser medido em gameplay ao vivo no PC alvo.
 
 ### 6.3. Travamentos (Stutters de ~490 ms) durante Movimentação de Câmera e Streaming
 - **Remapeamento de páginas físicas (`CopyPageMappingsBatchX` → `xmem::map_alias`):** Durante o streaming, o título mapeia ~850 páginas de 64 KiB por frame no seu tiled heap, cada uma exigindo chamadas `UnmapViewOfFile2` e `MapViewOfFile3` no kernel do Windows, custando **246 ms em um único frame** (quase tudo aguardando o lock de espaço de endereçamento do processo).
@@ -164,8 +166,8 @@ Durante a inspeção e configuração técnica do ambiente local nesta máquina 
 - **Git & Repositório:** Clone ativo na branch `main` (commit `d827419`), apontando para `https://github.com/Vapg2015/TTA-TonyTheftAuto.git`. Hooks instalados via `cargo xtask install-hooks` (`.githooks/pre-commit`).
 - **Rust Toolchain (`rustup`):** O toolchain pinado em `rust-toolchain.toml` (`1.98.1-x86_64-pc-windows-msvc` com `rustfmt` e `clippy`) está instalado e ativo (`rustc 1.98.1`, `cargo 1.98.1`).
 - **MSVC & Windows 10/11 SDK (`Visual Studio 2022 BuildTools`):** Instalado em `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` com `Microsoft.VisualStudio.Workload.VCTools` (`link.exe`, bibliotecas de importação do Windows e `C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxil.dll`).
-- **Dados do Jogo (`victory.toml`):** O usuário informou que ainda não possui o dump do título; o desenvolvimento e a validação serão conduzidos inicialmente via suíte de testes automatizados (`cargo test --workspace`).
-- **Estrutura da Suíte de Testes Raiz (`/tests`):** Integrada ao workspace Cargo como pacote `victory-tests` (`tests/Cargo.toml`, `tests/suite.rs`, `tests/phase0_baseline.rs`), mantendo `tests/fixtures/hle-probe` excluído como fixture standalone. Toda nova funcionalidade deve registrar testes em `/tests` para execução automática via `cargo test --workspace --locked`.
+- **Dados do Jogo (`victory.toml`):** Configurado localmente em `victory.toml` (git-ignored, apontando para o dump do título fora do repositório, validado por `victory config` e `cargo xtask policy` conforme Regra #1).
+- **Estrutura da Suíte de Testes Raiz (`/tests`):** Integrada ao workspace Cargo como pacote `victory-tests` (`tests/Cargo.toml`, `tests/suite.rs`, `tests/phase0_baseline.rs`, `tests/phase1_gpu_stability.rs`, `tests/phase2_submit_and_threads.rs`), mantendo `tests/fixtures/hle-probe` excluído como fixture standalone. Toda nova funcionalidade deve registrar testes em `/tests` para execução automática via `cargo test --workspace --locked`.
 - **Estado da Fase 0 (Baseline, Clippy e Política de Assets — Concluída em 2026-11-25):**
   - Corrigida a violação de tamanho em `diagnostics/timing-run-2026-11-25.txt` (recortado para `373.481 bytes`, abaixo do limite de `524.288 bytes` de `xtask/src/policy.rs`, preservando o cabeçalho de inicialização e as últimas 1.200 linhas de métricas de mundo).
   - Corrigida a condição de corrida entre os 2 thread groups de 64 lanes no teste `indirect::tests::warp_budget_saturates_without_wraparound_and_preserves_draw_fields` (`crates/victory-gpu/src/indirect.rs`), aceitando `[1, 2]` (Grupo 0 vencedor) ou `[64, 65]` (Grupo 1 vencedor).
@@ -174,8 +176,14 @@ Durante a inspeção e configuração técnica do ambiente local nesta máquina 
 - **Estado da Fase 1 (Estabilidade GPU, Lifetimes e Gestão de VRAM 12 GB — Concluída em código/testes em 2026-11-25):**
   - Corrigidas 8 causas-raiz de UAF, TOCTOU, descarte prematuro de `Tiled`/`ID3D12Heap`/shadows, validação de `texback` e aliasing barriers ilegais em recursos *committed* em `crates/victory-gpu`.
   - Eliminado o crash intermitente `0xc0000005` no teardown paralelo de `queue2::tests::Warp` (`5/5` execuções paralelas consecutivas de `victory-gpu --lib` sem falhas).
-  - Adicionados 12 novos testes (7 unitários em `victory-gpu` + 5 de integração em `tests/phase1_gpu_stability.rs`), elevando a suíte do workspace para **602 passed, 0 failed, 12 ignored**, com `cargo xtask policy` e `cargo clippy` (padrão e `--all-features`) limpos.
-  - Documentação dedicada registrada em `plans/documentacao/estabilidade-vram-e-retire.md`. `[INCERTEZA: confirmação empírica de sessão longa no título real pendente do dump do jogo.]`
+  - Adicionados 12 novos testes (7 unitários em `victory-gpu` + 5 de integração em `tests/phase1_gpu_stability.rs`), elevando a suíte do workspace para **602 passed, 0 failed, 12 ignored**.
+  - Documentação dedicada registrada em `plans/documentacao/estabilidade-vram-e-retire.md`. `[INCERTEZA: confirmação empírica de sessão longa no título real pendente de execução em gameplay.]`
+- **Estado da Fase 2 (Thread de Submissão, Copy-Back Seletivo e Afinidade i7-12700KF — Concluída em código/testes em 2026-11-26):**
+  - `VICTORY_ABSENT_ONCE=1|event` migrado para invalidação orientada a eventos (`ABSENT_EVENT_ONLY`, `title_memory_committed` conectado ao `XMemVirtualAlloc`, nota inicial gravada em `protect_here`).
+  - `VICTORY_SELECTIVE_BACK=1|alt` implementado em `backreads.rs`, `shadow.rs`, `host.rs` e `inplace.rs` (habilitado em todos os builds Windows, skip em `Shadow::gpu_writes()`, 4 proteções de rebaixamento imediato).
+  - Piso `VICTORY_SLOW_CORES_MIN` ajustado para `4` em `framelog.rs` e pool DirectStorage escalado 1:1 para os 4 E-cores do i7-12700KF em `dstorage.rs` (`VICTORY_DISK_CORES=slow` / `VICTORY_DISK_WORKERS`).
+  - Adicionados 10 novos testes (7 unitários em `victory-gpu`/`victory-hle` + 3 de integração em `tests/phase2_submit_and_threads.rs`), elevando a suíte do workspace para **612 passed, 0 failed, 12 ignored**, com `cargo xtask policy` e `cargo clippy` (padrão e `--all-features`) limpos.
+  - Documentação dedicada registrada em `plans/documentacao/otimizacao-submit-thread-e-copyback.md`. `[INCERTEZA: ganho de frame time em gameplay ao vivo ainda pendente de medição empírica no PC alvo.]`
 
 ---
 

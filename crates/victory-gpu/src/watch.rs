@@ -309,7 +309,6 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
 
 /// The asking that last found the 64 KiB page numbered `page` written (0:
 /// never). Read only, for `crate::backreads`.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn stamp(page: usize) -> u64 {
     JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).written.get(&page).copied().unwrap_or(0)
 }
@@ -650,34 +649,59 @@ pub(crate) fn clean(page: usize) -> bool {
     guards().clean.contains(&page)
 }
 
-/// `VICTORY_ABSENT_ONCE`: 0 off, 1 on, 2 in turn ([`absent_once`]).
+/// Sentinel `keep` duration meaning an uncommitted-block note never expires by
+/// wall-clock timer and is invalidated exclusively by memory mapping/commit
+/// events (`title_memory_remapped`, `title_memory_committed`,
+/// `title_memory_written`).
+pub const ABSENT_EVENT_ONLY: u64 = u64::MAX;
+
+/// Parses `VICTORY_ABSENT_MS`: unset, `"0"`, or `"event"` selects event-driven
+/// invalidation ([`ABSENT_EVENT_ONLY`]); a positive integer sets a bounded
+/// fallback TTL in milliseconds (`1..=60_000`).
+pub fn parse_absent_ms(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim) {
+        None | Some("" | "0" | "event") => ABSENT_EVENT_ONLY,
+        Some(text) => text
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map_or(ABSENT_EVENT_ONLY, |n| n.clamp(1, 60_000)),
+    }
+}
+
+/// Whether an absent-block verification note recorded at `verified_at` is still
+/// valid at time `now` under retention policy `keep` (`0` = disabled,
+/// [`ABSENT_EVENT_ONLY`] = valid until explicitly invalidated by a map/commit
+/// event, otherwise valid while `now < verified_at + keep`).
+pub fn absent_note_valid(verified_at: u64, now: u64, keep: u64) -> bool {
+    if keep == 0 {
+        return false;
+    }
+    keep == ABSENT_EVENT_ONLY || now < verified_at.saturating_add(keep)
+}
+
+/// `VICTORY_ABSENT_ONCE`: 0 off, 1 on (`1` or `event`), 2 in turn (`alt`).
 fn absent_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_ABSENT_ONCE").as_deref() {
-        Ok("1") => 1,
+    *MODE.get_or_init(|| match std::env::var("VICTORY_ABSENT_ONCE").as_deref().map(str::trim) {
+        Ok("1" | "event") => 1,
         Ok("alt") => 2,
         _ => 0,
     })
 }
 
 /// Whether a block of view memory that Windows said is uncommitted is not
-/// asked about again for [`absent_keep_ms`] (`VICTORY_ABSENT_ONCE=1`; off
-/// by default).
+/// asked about again until a mapping/commit event arrives (or until
+/// `VICTORY_ABSENT_MS` elapses when a bounded TTL is requested).
 ///
 /// A block noted absent is never "clean", so a range that holds one is
 /// walked block by block at every asking, and every such block is a
 /// question to Windows (`uncommitted_end`): the title's unmapped pages are
-/// placeholders of 64 KiB each, so one question answers for one block. The
-/// profile of run 249 has 5.7 ms a frame of the submitting thread in
-/// `VirtualQuery` under [`guard`], with the guards' lock held, which the
-/// title's threads wait for in their write faults.
+/// placeholders of 64 KiB each, so one question answers for one block.
 ///
-/// What the runtime maps there it tells ([`title_memory_remapped`]), and
-/// that forgets the block and its note at once, with or without the
-/// switch. What changes: memory that appears at such an address without
-/// the runtime's word (a commit that is not a page mapping) is seen up to
-/// [`absent_keep_ms`] later than before; until then its copy holds zeros,
-/// as it did while nothing was there.
+/// The runtime notifies [`title_memory_remapped`] on every physical-page
+/// map/unmap and [`title_memory_committed`] on every `XMemVirtualAlloc`
+/// commit, forgetting affected absent notes immediately.
 ///
 /// `VICTORY_ABSENT_ONCE=alt`: twenty seconds with, twenty without, in
 /// turn, each change said in the log with the counts of the phase before.
@@ -691,9 +715,14 @@ fn absent_once() -> bool {
             static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
             if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
                 let [asked, kept] = absent_looks();
+                let ttl = absent_keep_ms();
+                let policy = if ttl == ABSENT_EVENT_ONLY {
+                    "until remapped/committed".to_owned()
+                } else {
+                    format!("only after {ttl} ms")
+                };
                 tracing::info!(
-                    "blocks of view memory found uncommitted are asked of Windows again only after {} ms from now (VICTORY_ABSENT_ONCE=alt): {}; since the change before: {asked} questions to Windows about such blocks, {kept} blocks answered from their note",
-                    absent_keep_ms(),
+                    "blocks of view memory found uncommitted are asked of Windows again {policy} from now (VICTORY_ABSENT_ONCE=alt): {}; since the change before: {asked} questions to Windows about such blocks, {kept} blocks answered from their note",
                     if on { "ON" } else { "off, at every asking as usual" }
                 );
             }
@@ -703,11 +732,14 @@ fn absent_once() -> bool {
 }
 
 /// How long a block found uncommitted is not asked about again
-/// ([`absent_once`]): `VICTORY_ABSENT_MS`, 100 by default (about a frame),
-/// 1 to 1000.
+/// ([`absent_once`]): `VICTORY_ABSENT_MS`, event-driven ([`ABSENT_EVENT_ONLY`])
+/// by default, or `1..=60_000` ms if an explicit positive TTL is configured.
 fn absent_keep_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_ABSENT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(100, |n| n.clamp(1, 1000)))
+    *MS.get_or_init(|| {
+        let raw = std::env::var("VICTORY_ABSENT_MS").ok();
+        parse_absent_ms(raw.as_deref())
+    })
 }
 
 /// Since they were last taken ([`absent_looks`]): questions to Windows
@@ -732,16 +764,22 @@ fn guard_ms() -> u64 {
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let keep = if absent_once() { absent_keep_ms() } else { 0 };
-    let written = guard_at(start, end, if keep != 0 { guard_ms() } else { 0 }, keep);
+    let now = if keep != 0 && keep != ABSENT_EVENT_ONLY { guard_ms() } else { 0 };
+    let written = guard_at(start, end, now, keep);
     // Always on: the counts every 65,536 askings (in turn they are said
     // at each change).
     if absent_mode() == 1 {
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if (CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1).is_multiple_of(65_536) {
             let [asked, kept] = absent_looks();
+            let ttl = absent_keep_ms();
+            let policy = if ttl == ABSENT_EVENT_ONLY {
+                "until remapped/committed".to_owned()
+            } else {
+                format!("only after {ttl} ms")
+            };
             tracing::info!(
-                "blocks of view memory found uncommitted are asked of Windows again only after {} ms (VICTORY_ABSENT_ONCE=1): in the last 65536 askings of the guards {asked} questions to Windows about such blocks, {kept} blocks answered from their note",
-                absent_keep_ms()
+                "blocks of view memory found uncommitted are asked of Windows again {policy} (VICTORY_ABSENT_ONCE=1): in the last 65536 askings of the guards {asked} questions to Windows about such blocks, {kept} blocks answered from their note"
             );
         }
     }
@@ -750,7 +788,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 
 /// [`guard`] at the moment `now` ([`guard_ms`]). `keep`: for how many
 /// milliseconds a block Windows said is uncommitted is not asked about
-/// again ([`absent_once`]); 0: it is asked about at every asking.
+/// again ([`absent_once`]); `0`: asked at every asking; [`ABSENT_EVENT_ONLY`]:
+/// cached until invalidated by a mapping/commit event.
 fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>> {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
@@ -792,10 +831,12 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
         let is_clean = next_clean < clean.len() && clean[next_clean] == block;
         let mut open = block < last && !is_clean;
         if open && g.absent.contains(&block) {
-            // Found uncommitted a moment ago ([`absent_once`]): Windows is
-            // not asked again yet. What the runtime maps there it tells,
-            // and that takes the block out of `absent` and its note away.
-            let noted = keep != 0 && g.verified.get(&block).is_some_and(|&at| now < at.saturating_add(keep));
+            // Found uncommitted ([`absent_once`]): Windows is not asked again
+            // until invalidated by a mapping/commit event or TTL expiration.
+            let noted = g
+                .verified
+                .get(&block)
+                .is_some_and(|&at| absent_note_valid(at, now, keep));
             if noted {
                 ABSENT_LOOKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 open = false;
@@ -826,7 +867,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
             }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(&mut g, from, block, now, keep);
         }
     }
     Some(written)
@@ -882,8 +923,8 @@ fn is_view(start: usize, end: usize) -> bool {
 /// at every other view of them are made read-only too: a write through
 /// one of those is this memory written, and only a fault can say so.
 /// `VICTORY_VIEW_GUARD=0` leaves the other views as they are, as before.
-fn protect(g: &mut Guards, from: usize, to: usize) {
-    protect_here(g, from, to);
+fn protect(g: &mut Guards, from: usize, to: usize, now: u64, keep: u64) {
+    protect_here(g, from, to, now, keep);
     if !view_guard() {
         return;
     }
@@ -951,7 +992,7 @@ fn protect_alias(g: &mut Guards, block: usize) {
 }
 
 /// [`protect`] for one range, without the other views of its pages.
-fn protect_here(g: &mut Guards, from: usize, to: usize) {
+fn protect_here(g: &mut Guards, from: usize, to: usize, now: u64, keep: u64) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -984,6 +1025,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             let error = std::io::Error::last_os_error();
             if block < uncommitted_end(block) {
                 g.absent.insert(block);
+                if keep != 0 {
+                    g.verified.insert(block, now);
+                }
             } else {
                 // Diagnostics: a committed block that will not be made
                 // read-only is reported written at every asking and never
@@ -1064,7 +1108,16 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
-    open(&mut guards(), at, at.saturating_add(len));
+    {
+        let mut g = guards();
+        let end = at.saturating_add(len);
+        open(&mut g, at, end);
+        let absent: Vec<usize> = g.absent.range(at / BLOCK..end.div_ceil(BLOCK)).copied().collect();
+        for block in absent {
+            g.absent.remove(&block);
+            g.verified.remove(&block);
+        }
+    }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
 }
@@ -1133,7 +1186,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     {
         let mut g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+        let range = at / BLOCK..end.div_ceil(BLOCK);
+        let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
+        for block in absent {
+            g.absent.remove(&block);
+            g.verified.remove(&block);
+        }
+        let guarded = g.protected.range(range).count() as u64;
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
@@ -1231,8 +1290,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
-    // Stored pages followed there end (`VICTORY_BACK_READS`): counted only.
-    #[cfg(feature = "diagnostics")]
+    // Stored pages followed there end (`VICTORY_BACK_READS` / `VICTORY_SELECTIVE_BACK`).
     crate::backreads::remapped(at, len);
     crate::texback::remapped(at, len);
     // A placed texture there arrives, goes or changes with no descriptor
@@ -1276,6 +1334,25 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let viewed: Vec<usize> = g.viewed.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).copied().collect();
     for block in viewed {
         g.viewed.remove(&block);
+    }
+}
+
+/// The runtime committed title memory `[at, at + len)` (for example via
+/// `XMemVirtualAlloc(..., MEM_COMMIT)`): blocks previously noted uncommitted
+/// in that range are forgotten so the next guard check inspects them, without
+/// classifying private committed memory as a section view.
+pub fn title_memory_committed(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    crate::texback::remapped(at, len);
+    crate::descriptor::host::remapped(at, len);
+    let mut g = guards();
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    let absent: Vec<usize> = g.absent.range(range).copied().collect();
+    for block in absent {
+        g.absent.remove(&block);
+        g.verified.remove(&block);
     }
 }
 
@@ -1918,6 +1995,89 @@ mod tests {
         let top = usize::MAX - 16;
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
+        title_memory_committed(top, usize::MAX);
+    }
+
+    #[test]
+    fn parse_absent_ms_and_note_validity_cover_event_and_ttl_modes() {
+        assert_eq!(parse_absent_ms(None), ABSENT_EVENT_ONLY);
+        assert_eq!(parse_absent_ms(Some("")), ABSENT_EVENT_ONLY);
+        assert_eq!(parse_absent_ms(Some("0")), ABSENT_EVENT_ONLY);
+        assert_eq!(parse_absent_ms(Some("event")), ABSENT_EVENT_ONLY);
+        assert_eq!(parse_absent_ms(Some("invalid")), ABSENT_EVENT_ONLY);
+        assert_eq!(parse_absent_ms(Some("250")), 250);
+        assert_eq!(parse_absent_ms(Some("999999")), 60_000);
+
+        assert!(!absent_note_valid(10, 10, 0));
+        assert!(absent_note_valid(10, 50, 100));
+        assert!(!absent_note_valid(10, 110, 100));
+        assert!(absent_note_valid(0, u64::MAX - 1, ABSENT_EVENT_ONLY));
+    }
+
+    #[test]
+    fn event_only_absent_blocks_persist_until_commit_without_polluting_viewed() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            SEC_RESERVE, UnmapViewOfFile,
+        };
+
+        const SIZE: usize = 2 * BLOCK;
+        struct View(MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for View {
+            fn drop(&mut self) {
+                title_memory_remapped(self.0.Value as usize, SIZE);
+                // SAFETY: our view is still mapped.
+                unsafe { UnmapViewOfFile(self.0) };
+            }
+        }
+        // SAFETY: a fresh reserved pagefile section of two blocks.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let mapped = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            CloseHandle(section);
+            assert!(!mapped.Value.is_null());
+            View(mapped)
+        };
+        let start = view.0.Value as usize;
+        // Commit only block 0; leave block 1 reserved (uncommitted).
+        // SAFETY: block 0 belongs to our reserved view.
+        let committed = unsafe { VirtualAlloc(start as _, BLOCK, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(committed as usize, start);
+
+        // First ask with event-only cache marks block 1 absent AND verified immediately.
+        assert_eq!(
+            guard_at(start, start + SIZE, 0, ABSENT_EVENT_ONLY),
+            Some(vec![start / PAGE, (start + BLOCK) / PAGE])
+        );
+        // Second ask even at a far future timestamp trusts the note (no re-query).
+        assert_eq!(
+            guard_at(start, start + SIZE, 999_999, ABSENT_EVENT_ONLY),
+            Some(Vec::new())
+        );
+
+        // Commit block 1 and notify via `title_memory_committed`: the note must be invalidated.
+        // SAFETY: block 1 belongs to our reserved view.
+        let late = unsafe { VirtualAlloc((start + BLOCK) as _, BLOCK, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(late as usize, start + BLOCK);
+        title_memory_committed(start + BLOCK, BLOCK);
+        assert_eq!(
+            guard_at(start, start + SIZE, 1_000_000, ABSENT_EVENT_ONLY),
+            Some(vec![(start + BLOCK) / PAGE])
+        );
+
+        // `title_memory_committed` on a private range must not mark it in `g.viewed`.
+        let fake_block = (usize::MAX / BLOCK) - 4;
+        title_memory_committed(fake_block * BLOCK, BLOCK);
+        assert!(!guards().viewed.contains(&fake_block));
     }
 }
 

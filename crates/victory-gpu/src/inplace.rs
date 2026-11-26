@@ -434,9 +434,11 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
 pub(crate) fn back_own() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    match *MODE.get_or_init(|| match std::env::var("VICTORY_BACK_OWN_VIEW").as_deref() {
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_BACK_OWN_VIEW").as_deref().map(str::trim) {
+        Ok("0") => 0,
         Ok("1") => 1,
         Ok("alt") => 2,
+        _ if crate::backreads::selective_enabled() => 1,
         _ => 0,
     }) {
         0 => false,

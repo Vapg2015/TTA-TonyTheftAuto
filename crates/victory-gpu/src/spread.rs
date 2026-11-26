@@ -247,6 +247,18 @@ mod tests {
     }
 
     #[test]
+    fn i7_12700kf_topology_widens_crowded_groups_onto_four_e_cores() {
+        // Intel i7-12700KF: 16 P-core logical processors (0..16) + 4 E-cores (16..20).
+        let all = 0x000F_FFFF;
+        let spare = 0x000F_0000;
+        assert!(console_pinning(0x1F00, all));
+        assert!(console_pinning(0xFFFF, all));
+        assert!(!console_pinning(all, all));
+        assert_eq!(widened(0x1F00, 11, spare), 0x000F_1F00);
+        assert_eq!(widened(0x00FF, 8, spare), 0x00FF);
+    }
+
+    #[test]
     fn this_process_has_threads_and_they_have_masks() {
         let ids = threads();
         assert!(!ids.is_empty());

@@ -204,6 +204,68 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
     sets
 }
 
+/// Selects the CPU set ids of the fastest efficiency class (`best`) when the
+/// processor is hybrid (has more than one efficiency class); empty when all
+/// cores are alike or `sets` is empty.
+pub fn select_fast_cpu_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
+    let Some(best) = sets.iter().map(|c| c.2).max() else {
+        return Vec::new();
+    };
+    let fast: Vec<u32> = sets.iter().filter(|c| c.2 == best).map(|c| c.0).collect();
+    if fast.len() == sets.len() {
+        Vec::new()
+    } else {
+        fast
+    }
+}
+
+/// Selects the CPU set ids of efficiency classes below the fastest (`best`)
+/// when at least `min_slow` slow logical processors exist (e.g. 4 E-cores on
+/// Intel i7-12700KF, 12 E-cores on i7-14700KF). Empty otherwise.
+pub fn select_slow_cpu_sets(sets: &[(u32, u8, u8)], min_slow: usize) -> Vec<u32> {
+    let Some(best) = sets.iter().map(|c| c.2).max() else {
+        return Vec::new();
+    };
+    let slow: Vec<u32> = sets.iter().filter(|c| c.2 < best).map(|c| c.0).collect();
+    if slow.len() < min_slow.max(1) {
+        Vec::new()
+    } else {
+        slow
+    }
+}
+
+/// Minimum number of slow logical processors (E-cores) required before
+/// [`keep_on_slow_cores`] pins helper threads to them (`VICTORY_SLOW_CORES_MIN`;
+/// default 4 so Intel Alder Lake 8P+4E CPUs such as i7-12700KF benefit).
+pub fn slow_cores_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_SLOW_CORES_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(4, |n| n.clamp(1, 64))
+    })
+}
+
+/// Number of slow logical processors (E-cores) in group 0; 0 if all cores are
+/// alike.
+pub fn slow_core_count() -> usize {
+    let sets = cpu_sets();
+    let Some(best) = sets.iter().map(|c| c.2).max() else {
+        return 0;
+    };
+    sets.iter().filter(|c| c.2 < best).count()
+}
+
+/// Number of fast logical processors (P-cores / threads) in group 0.
+pub fn fast_core_count() -> usize {
+    let sets = cpu_sets();
+    let Some(best) = sets.iter().map(|c| c.2).max() else {
+        return 0;
+    };
+    sets.iter().filter(|c| c.2 == best).count()
+}
+
 /// The slow logical processors of group 0 as a mask (a lower efficiency
 /// class than the best): 0 where all cores are alike.
 pub fn slow_processors() -> usize {
@@ -228,10 +290,9 @@ pub fn keep_on_fast_cores(what: &str) {
         return;
     }
     let sets = cpu_sets();
-    let best = sets.iter().map(|c| c.2).max().unwrap_or(0);
-    let fast: Vec<u32> = sets.iter().filter(|c| c.2 == best).map(|c| c.0).collect();
+    let fast = select_fast_cpu_sets(&sets);
     // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() || fast.len() == sets.len() {
+    if fast.is_empty() {
         return;
     }
     // SAFETY: our own thread and a list of the system's own set ids.
@@ -244,22 +305,21 @@ pub fn keep_on_fast_cores(what: &str) {
 }
 
 /// Asks the system to run the calling thread on the slow cores only, where
-/// the processor has two kinds and at least eight slow logical processors
-/// (a helper that must not take a fast core from the title's threads).
-/// True if it was asked.
+/// the processor has two kinds and at least [`slow_cores_min`] (4 by default,
+/// supporting 8P+4E CPUs such as i7-12700KF as well as 8P+12E CPUs) slow
+/// logical processors (a helper that must not take a fast core from the
+/// title's threads). True if it was asked.
 ///
 /// The title pins its threads as on the console, where disk decompression
 /// is the hardware's: measured on a 14700KF, 31 of its threads are tied to
-/// logical processors 0-13, the fast cores. The layer decompresses on as
-/// many worker threads as there are logical processors (28), free to run
-/// anywhere: in the opening cutscene's streaming stretch about ten of them
-/// were busy while the title's recording calls took three times as long.
+/// logical processors 0-13, the fast cores. The layer decompresses on worker
+/// threads: pinning them to slow cores keeps streaming decompression off
+/// the title's recording and render threads.
 pub fn keep_on_slow_cores(what: &str) -> bool {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     let sets = cpu_sets();
-    let best = sets.iter().map(|c| c.2).max().unwrap_or(0);
-    let slow: Vec<u32> = sets.iter().filter(|c| c.2 < best).map(|c| c.0).collect();
-    if slow.len() < 8 {
+    let slow = select_slow_cpu_sets(&sets, slow_cores_min());
+    if slow.is_empty() {
         return false;
     }
     // SAFETY: our own thread and a list of the system's own set ids.
@@ -651,5 +711,30 @@ mod tests {
         here(H::PaceUs, 5);
         here(H::PaceUs, 6);
         assert_eq!(HERE.with(|c| c.get())[H::PaceUs as usize], 11);
+    }
+
+    #[test]
+    fn hybrid_cpu_set_selection_handles_i7_12700kf_i7_14700kf_and_homogeneous() {
+        // Intel i7-12700KF: 16 P-core logical processors (class 1) + 4 E-cores (class 0).
+        let sets_12700kf: Vec<(u32, u8, u8)> = (0..16u8)
+            .map(|p| (0x100 + u32::from(p), p, 1))
+            .chain((16..20u8).map(|p| (0x100 + u32::from(p), p, 0)))
+            .collect();
+        assert_eq!(select_fast_cpu_sets(&sets_12700kf).len(), 16);
+        assert_eq!(select_slow_cpu_sets(&sets_12700kf, 4).len(), 4);
+        assert!(select_slow_cpu_sets(&sets_12700kf, 8).is_empty());
+
+        // Intel i7-14700KF: 16 P-threads (class 1) + 12 E-cores (class 0).
+        let sets_14700kf: Vec<(u32, u8, u8)> = (0..16u8)
+            .map(|p| (0x100 + u32::from(p), p, 1))
+            .chain((16..28u8).map(|p| (0x100 + u32::from(p), p, 0)))
+            .collect();
+        assert_eq!(select_fast_cpu_sets(&sets_14700kf).len(), 16);
+        assert_eq!(select_slow_cpu_sets(&sets_14700kf, 4).len(), 12);
+
+        // Homogeneous CPU (all cores equal class): both selectors return empty.
+        let sets_uniform: Vec<(u32, u8, u8)> = (0..16u8).map(|p| (0x100 + u32::from(p), p, 0)).collect();
+        assert!(select_fast_cpu_sets(&sets_uniform).is_empty());
+        assert!(select_slow_cpu_sets(&sets_uniform, 4).is_empty());
     }
 }

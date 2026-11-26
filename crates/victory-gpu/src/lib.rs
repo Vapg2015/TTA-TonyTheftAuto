@@ -15,7 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod backreads;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -83,11 +83,14 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
+pub use backreads::{BackObservation, BackPolicy, SelectiveDecision};
+#[cfg(windows)]
 pub use host::{can_bury, on_failure, vram_idle_ms};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
+    ABSENT_EVENT_ONLY, absent_note_valid, parse_absent_ms, title_memory_committed,
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,
     writing as kernel_will_write,
 };
