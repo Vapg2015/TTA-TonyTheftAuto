@@ -84,13 +84,34 @@ Na validação ao vivo da Fase 3 (mundo 3D na RTX 4070 12 GB), os logs de teleme
 
 ---
 
-## 4. Verificação Automatizada e Próximo Teste ao Vivo
+## 4. Verificação Automatizada e Resultados Reais ao Vivo (RTX 4070 12 GB)
 
-- **Testes unitários e de integração adicionados na Fase 4:**
+- **Testes unitários e de integração adicionados na Fase 4 (workspace: 635 passed, 0 failed, 12 ignored):**
   - `victory-shader`: `wide_raw_load_trim_matrix`, `trim_wide_raw_loads_shrinks_trailing_and_leading_dead_dwords` (`opt.rs`), e `scalar_buffer_load_dead_trailing_dword_at_view_end` (`emit/mod.rs`, validado por `dxil.dll` e executado no adaptador WARP com `VICTORY_SHADER_OPT=127`).
   - `victory-gpu`: `warp_card_compare_wide_detects_single_byte_and_lane_swaps`, `warp_indirect_compute_over_65535_clamps_and_reports_telemetry` (`indirect.rs`, executados em WARP), e `unknown_pipeline_recognises_root_signature_in_first_descriptor_word` (`device.rs`).
   - `/tests/phase4_gpu_opt.rs`: 5 testes de integração cobrindo todos os 4 pilares da Fase 4.
-- **`[INCERTEZA]` Validação empírica pendente no jogo real (RTX 4070 12 GB):**
-  - Confirmar queda de `our send-and-hash lists` (`20,4 ms` → alvo `< 5 ms`) e `our compare lists` (`6,1 ms` → alvo `< 2 ms`) com `VICTORY_CARD_HASH_WIDE=1`.
-  - Confirmar redução drástica de `"the list had stopped gathering"` (`118–338`/frame → próximo de `0`) com `VICTORY_INDIRECT_GATHER=1` + `VICTORY_INDIRECT_GATHER_SPLIT=1`.
-  - Confirmar renderização correta da água e iluminação com `VICTORY_SHADER_OPT=127` (sem regressão do Run 277) e verificar telemetria de `indirect compute dispatches` `> 65.535`.
+
+### Resultados Empíricos ao Vivo (`live-run-phase4.log` vs `live-run-phase3-round3.log`)
+
+Sessão real no PC alvo (**i7-12700KF | RTX 4070 12 GB | 32 GB RAM**) com `VICTORY_CARD_HASH_WIDE=1`, `VICTORY_INDIRECT_GATHER_SPLIT=1` e `VICTORY_SHADER_OPT=127` (**0 erros, 0 panics, 0 `device removed`**; `3.042` shaders traduzidos e gravados no cache em disco para `OPT=127`):
+
+| Métrica (Mundo 3D steady-state, `0 pipelines made`) | Fase 3 Rodada 3 (Baseline) | **Fase 4 (Ao Vivo)** | Variação |
+|---|---|---|---|
+| **GPU `our send-and-hash lists` (1.500–3.500 draws)** | `18,82 ms` | **`4,80 ms`** | **`-74,5%` (3,9× mais rápido)** |
+| **GPU `our compare lists` (1.500–3.500 draws)** | `5,31 ms` | **`1,83 ms`** | **`-65,5%` (2,9× mais rápido)** |
+| **GPU `all other lists` / jogo (1.500–3.500 draws)** | `28,9 ms` (`2.580` draws) | **`27,6 ms`** (`2.747` draws) | **`-4,5%` com +6,5% mais draws** |
+| **GPU Total (1.500–3.500 draws)** | **`53,0 ms`** | **`34,2 ms`** | **`-35,5%` (`-18,8 ms` de GPU!)** |
+| **GPU Total — cenas pesadas (`> 3.500` draws)** | **`68,7 ms`** (`sh 22,12`, `cmp 6,09`, `jogo 40,5`) | **`43,7 ms`** (`sh 6,16`, `cmp 1,99`, `jogo 35,5`) | **`-36,4%` (`-25,0 ms` de GPU; `-5,0 ms` no jogo!)** |
+| **GPU Idle (`card: idle`)** | `23,5–30,1 ms` | **`51,1–73,2 ms`** | **GPU sobrando; teto atual de FPS é 100% CPU `submit thread` (`68–96 ms`)** |
+| **Frames longos 3D (sem compilação de pipeline)** | `314,0 ms` (`sh 46,63`, `cmp 13,81`) | **`247,0 ms`** (`sh 12,51`, `cmp 4,22`) | **`-21,3%` (`-67,0 ms`)** |
+| **Indirect Gather (`Gathered` / `Stopped` / `Cuts`)** | `504` / `710,9` / `0,0` | **`1.420` (+182%)** / **`187,8` (-73,6%)** / **`8,5–15,4` cuts/f** | **-73,5% clamps inline de draw** |
+| **Compute indireto `> 65.535` em X (telemetria)** | sem contador | **`86.800–96.864` grupos**, **`0,33–1,67`/frame** | Confirmado ao vivo (`~1` dispatch/frame truncado) |
+| **Slots `0x218` / `0x1c8` (`root_sig_bytes`)** | não verificado em runtime | **`Some(1304)` (`0x218`), `Some(1328)`/`Some(112)` (`0x1c8`)** | 100% confirmado em runtime; 0 drops por pipeline nulo |
+
+### Diagnóstico das Observações Visuais e de Desempenho
+
+1. **Engasgos iniciais:** esperados na primeira execução após alterar `victory-shader` + `VICTORY_SHADER_OPT=127` (`3.042` shaders traduzidos e persistidos no cache em disco; nas próximas execuções não recompilam). Nas janelas finais pós-aquecimento (`2.100–3.057` draws, `0 pipe made`), o jogo rodou a **`74–86 ms` (`11,6–13,5 FPS`)** com GPU total de apenas `~28–38 ms`.
+2. **Por que o ganho de FPS ainda foi contido apesar de `-18,8` a `-25,0 ms` de economia na GPU:** a RTX 4070 agora completa o frame inteiro em **`34,2–43,7 ms`** e permanece **ociosa por `51,1–73,2 ms`** aguardando a CPU (`submit thread`, `68–96 ms`, dominada por `copies` + `copy-back`). Ou seja, a Fase 4 tirou a GPU do caminho crítico rumo aos 30 FPS (`33,3 ms`).
+3. **Iluminação:** houve melhora visível na iluminação interna do prólogo e **nenhuma regressão visual do `WIDE`** (`VICTORY_SHADER_OPT=127`). Os personagens ainda escuros/pretos em áreas sombreadas são causados diretamente pela ausência do ray tracing de iluminação indireta/sombras (`XboxBvhBuilder` desligado), que é exatamente o objetivo da **Fase 5**.
+4. **`[INCERTEZA]` sobre dispatches compute `> 65.535`:** a telemetria confirmou `0,33–1,67`/frame pedindo `86.800–96.864` grupos em X; eventual execução multi-chunk exigirá `USER_GROUP_X_OFFSET` em `victory-shader` + segundo `ExecuteIndirect` condicional caso demonstre impacto visual após a Fase 5.
+

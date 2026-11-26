@@ -213,11 +213,26 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   `*out = null` triggers the title's standard DXIL pipeline fallback with **0 null-pipeline drops**
   in 3D world (exposed `device::unknown_pipeline_calls()`; undocumented hardware sub-blob fields
   marked `[INCERTEZA]`).
+- **Live verification on i7-12700KF + RTX 4070 12 GB (`live-run-phase4.log`, 0 errors / 0 panics /
+  0 device losses):**
+  - `our send-and-hash lists` dropped **-74.5%** (`18.82 -> 4.80 ms` in 1,500–3,500 draw scenes;
+    `22.12 -> 6.16 ms` in `>3,500` draw scenes) and `our compare lists` dropped **-65.5%**
+    (`5.31 -> 1.83 ms`; `6.09 -> 1.99 ms`).
+  - Total GPU time fell **-35.5% to -36.4%** (`53.0 -> 34.2 ms` normal 3D, `68.7 -> 43.7 ms` heavy
+    5,000-draw views — with game GPU time down `-5.0 ms` from `40.5 -> 35.5 ms` under
+    `VICTORY_SHADER_OPT=127` + `GATHER_SPLIT`), and 3D long frames (excl. first-run shader cache
+    compile of 3,042 shaders) dropped **-21.3%** (`314.0 -> 247.0 ms`), hitting **74–86 ms
+    (11.6–13.5 FPS)** post-warmup. RTX 4070 now idles **51.1–73.2 ms/frame** waiting on the CPU
+    submit thread (`68–96 ms`).
+  - Indirect gather jumped **+182%** (`504 -> 1,420` draws/frame), `"the list had stopped gathering"`
+    fell **-73.6%** (`710.9 -> 187.8`/frame, `8.5–15.4` cuts/frame), `root_sig_bytes` confirmed
+    `Some(1304)` / `Some(1328)` / `Some(112)` in runtime, and restored compute telemetry measured
+    `0.33–1.67`/frame indirect compute dispatches asking `86,800–96,864` X groups. Interior prologue
+    lighting improved with no `WIDE` regression; shaded black characters remain Phase 5 (Ray Tracing).
 - **Added 11 Phase 4 tests (3 in `victory-shader`, 3 in `victory-gpu`, 5 in
   `tests/phase4_gpu_opt.rs`, workspace total: 635 passed, 0 failed, 12 ignored)** and documented
-  architecture, metrics, and switches in
-  `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`. `[INCERTEZA: live RTX 4070 timing and
-  water visual verification pending user run.]`
+  architecture, live RTX 4070 benchmarks, and switches in
+  `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`.
 
 ### Newest (2026-11-25, night UTC)
 
