@@ -335,7 +335,7 @@ pub(super) fn lane_uniform(
                 Atom::Uniform(scc) => !suspect_s.contains(&scc) || uni_s.contains(&scc),
                 Atom::Lane(v) => cmps.contains(&v),
                 Atom::Phi(v) => mphis.contains(&v),
-                Atom::Quad(_) | Atom::Opaque(_) | Atom::Constant(_) => false,
+                Atom::Quad(_) | Atom::Opaque(..) | Atom::Constant(_) => false,
             })
         };
 

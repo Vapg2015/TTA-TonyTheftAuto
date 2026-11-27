@@ -482,14 +482,23 @@ struct Own {
 /// host refused the view (not asked again).
 static OWN: Mutex<Option<std::collections::HashMap<usize, Option<Own>>>> = Mutex::new(None);
 
-/// Stores `bytes` at title address `at` through a view of our own
-/// ([`back_own`]), if `[at, at + bytes.len())` lies in one 64 KiB page of
-/// a title view of a section. Gives the addresses of that page in every
-/// title view that shows it (the page of `at` among them), or `None` with
-/// nothing written: not view memory, a page of very many views, the
-/// runtime changing mappings at this moment, or the host refusing.
-pub(crate) fn write_own(at: usize, bytes: &[u8]) -> Option<Vec<usize>> {
-    if bytes.is_empty() || at / K64 != (at + bytes.len() - 1) / K64 {
+/// Stores only the specified `(offset, len)` sub-runs of `bytes` at title
+/// address `at` through a view of our own ([`back_own`]), if
+/// `[at, at + bytes.len())` lies in one 64 KiB page of a title view of a
+/// section, so untouched gap bytes between shader writes are never overwritten
+/// over concurrent title CPU stores in the same 64 KiB page. Gives the
+/// addresses of that page in every title view that shows it (the page of `at`
+/// among them), or `None` with nothing written: not view memory, a page of
+/// very many views, the runtime changing mappings at this moment, or the host
+/// refusing.
+pub(crate) fn write_own_runs(at: usize, bytes: &[u8], runs: &[(usize, usize)]) -> Option<Vec<usize>> {
+    if bytes.is_empty() || runs.is_empty() || at / K64 != (at + bytes.len() - 1) / K64 {
+        return None;
+    }
+    if runs
+        .iter()
+        .any(|&(off, len)| off.checked_add(len).is_none_or(|end| end > bytes.len()))
+    {
         return None;
     }
     // No mapping changes until the bytes are in: the view found below
@@ -557,9 +566,20 @@ pub(crate) fn write_own(at: usize, bytes: &[u8]) -> Option<Vec<usize>> {
         }
         view.committed[block / 64] |= 1u64 << (block % 64);
     }
-    // SAFETY: committed bytes inside our own view; the source is the
-    // caller's slice.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (view.base + offset as usize) as *mut u8, bytes.len()) };
+    for &(off, len) in runs {
+        if len == 0 {
+            continue;
+        }
+        // SAFETY: committed bytes inside our own view; `off + len <= bytes.len()`
+        // and `offset + bytes.len() <= view.bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr().add(off),
+                (view.base + offset as usize + off) as *mut u8,
+                len,
+            );
+        }
+    }
     Some(shown)
 }
 

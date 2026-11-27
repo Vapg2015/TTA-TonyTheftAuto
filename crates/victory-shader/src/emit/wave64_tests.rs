@@ -733,3 +733,126 @@ fn native_wave32_mask_elsewhere_widens_without_barriers() {
     let Some(got) = on_the_card(&shader, [10, 0]) else { return };
     assert_eq!(got, 22, "popcount(~exec_lo) for 10 active lanes of a 32-lane wave");
 }
+
+/// Wave64 BVH-builder prefix-sum pattern on a 32-lane host: separate 32-bit
+/// `s_mov_b32 exec_lo, 0` + `s_mov_b32 exec_hi, -1` restricts an instruction
+/// to upper-half lanes 32..63, then `s_mov_b32 exec_lo, -1` + `exec_hi, -1`
+/// restores all 64 lanes. Previously `pair_high` returned `None` on split
+/// 32-bit writes, evaluating `exec_lo = 0` for all 64 lanes and dropping the
+/// upper-half prefix-sum addition completely.
+#[test]
+fn split_exec_lo_hi_constant_masks_execute_upper_half_on_wave32() {
+    let words = [
+        0x7E04_0300, // v_mov_b32 v2, v0 (0..63)
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0xD760_000E,
+        0x0001_3F02, // v_readlane_b32 s14, v2, 31 (s14 = 31; forces wave32 exchange)
+        0xBEFE_0380, // s_mov_b32 exec_lo, 0
+        0xBEFF_03C1, // s_mov_b32 exec_hi, -1 (lanes 32..63 only)
+        0x4A04_040E, // v_add_nc_u32 v2, s14, v2
+        0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+        0xBEFF_03C1, // s_mov_b32 exec_hi, -1 (all 64 lanes)
+        0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xE070_1000,
+        0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen
+    ];
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("split constant EXEC must lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+        eprintln!("the hardware device does not take this program; not run");
+        return;
+    };
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(64)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    for lane in 0..64u32 {
+        let expected = if lane < 32 { lane + 1 } else { lane + 31 + 1 };
+        assert_eq!(out[0][lane as usize], expected, "lane {lane}");
+    }
+}
+
+/// Runtime (non-constant) split 32-bit writes `s_mov_b32 exec_lo, s0` +
+/// `s_mov_b32 exec_hi, s1` carry both halves in `Atom::Opaque(lo, Some(hi))`
+/// and mask both lower (0..31) and upper (32..63) halves accurately on wave32.
+#[test]
+fn split_exec_lo_hi_runtime_masks_preserve_both_halves_on_wave32() {
+    let words = [
+        0x7E04_0300, // v_mov_b32 v2, v0 (0..63)
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0xD760_000E,
+        0x0001_3F02, // v_readlane_b32 s14, v2, 31 (forces wave32 exchange)
+        0xBEFE_0300, // s_mov_b32 exec_lo, s0
+        0xBEFF_0301, // s_mov_b32 exec_hi, s1
+        0x4A04_04FF,
+        100,         // v_add_nc_u32 v2, 100, v2
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0xE070_1000,
+        0x8002_0203, // buffer_store_dword v2, v3, s[8:11], 0 offen
+    ];
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("split runtime EXEC must lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+        eprintln!("the hardware device does not take this program; not run");
+        return;
+    };
+    let (lo_mask, hi_mask) = (0x0000_0005u32, 0x8000_0001u32); // lanes 0, 2, 32, 63
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
+            ud[u.index as usize] = lo_mask;
+        } else if let (RootType::Constants, 0, 1) = (u.root, u.slot, u.dword) {
+            ud[u.index as usize] = hi_mask;
+        }
+    }
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(64)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    let mask64 = u64::from(lo_mask) | (u64::from(hi_mask) << 32);
+    for lane in 0..64u32 {
+        let active = (mask64 >> lane) & 1 != 0;
+        let expected = if active { lane + 100 } else { lane };
+        assert_eq!(out[0][lane as usize], expected, "lane {lane} active={active}");
+    }
+}

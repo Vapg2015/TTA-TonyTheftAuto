@@ -46,8 +46,9 @@ pub enum Atom {
     Quad(Value),
     /// A mask the pass cannot see into (loaded, built from scalars, an
     /// EXEC write it does not follow): the lane's bit of the register pair
-    /// this value is a dword of.
-    Opaque(Value),
+    /// `(lo, hi)` (`hi` is `Some` in wave64 even when written by a separate
+    /// 32-bit instruction such as `s_mov_b32 exec_hi, ...`).
+    Opaque(Value, Option<Value>),
     /// A constant mask other than all lanes or none.
     Constant(u64),
 }
@@ -888,6 +889,29 @@ impl<'a> Lanes<'a> {
         }
     }
 
+    /// Constant 32-bit value written by `s_mov_b32` (for wave64 masks written
+    /// as separate 32-bit low/high halves, e.g. `s_mov_b32 exec_lo` + `exec_hi`).
+    fn const_u32(inst: &Inst) -> Option<u32> {
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "s_mov_b32" {
+            return None;
+        }
+        match *src.first()? {
+            Operand::Const(c @ 128..=208) => {
+                let v = if c <= 192 {
+                    i32::from(c) - 128
+                } else {
+                    192 - i32::from(c)
+                };
+                Some(v as u32)
+            }
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    }
+
     /// The mask a value pair holds, and whether it derives from EXEC or a
     /// VALU result.
     fn mask(&mut self, k: Key) -> (Bool, bool) {
@@ -904,10 +928,25 @@ impl<'a> Lanes<'a> {
                 let (lo, hi) = (self.defs.get(&k.0).copied(), self.defs.get(&k.1).copied());
                 let def = |d: Option<(usize, usize)>| d.map(|(b, i)| &p.blocks[b].insts[i]);
                 let m = match (lo, hi) {
-                    (Some(at), Some(hi)) if at == hi => def(lo)
+                    (Some(at), Some(hi_at)) if at == hi_at => def(lo)
                         .and_then(|i| self.sop(i))
                         .and_then(|r| r.dst)
                         .map(|d| d.1),
+                    (Some(_), Some(_)) if p.wave64 => {
+                        if let (Some(l), Some(h)) = (
+                            def(lo).and_then(Self::const_u32),
+                            def(hi).and_then(Self::const_u32),
+                        ) {
+                            let v = u64::from(l) | (u64::from(h) << 32);
+                            Some(match v {
+                                0 => Bool::FALSE,
+                                u64::MAX => Bool::TRUE,
+                                _ => self.b.atom(Atom::Constant(v), 0),
+                            })
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 };
                 // What an EXEC write the pass does not follow leaves there.
@@ -917,15 +956,12 @@ impl<'a> Lanes<'a> {
                     })
                 };
                 let derived = exec_write(lo, k.0) || exec_write(hi, k.1);
-                // shortcut: the atom names the pair by its low dword, and
-                // lowering takes the high dword written beside it. For halves
-                // written apart (two `s_mov_b32`) lanes 32-63 are wrong unless
-                // lowering has no value for the low dword (EXEC, compares)
-                // and refuses. Give the atom both dwords when such code
-                // turns up.
+                // Keep both dwords for wave64 opaque masks so halves written
+                // apart (two `s_mov_b32` instructions) never drop lanes 32-63.
                 let m = m.unwrap_or_else(|| {
-                    let born = self.born(k.0);
-                    self.b.atom(Atom::Opaque(k.0), born)
+                    let born = self.born(k.0).max(self.born(k.1));
+                    let hi_val = self.p.wave64.then_some(k.1);
+                    self.b.atom(Atom::Opaque(k.0, hi_val), born)
                 });
                 (m, derived)
             }
@@ -1843,6 +1879,53 @@ mod tests {
                 .iter()
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
+        );
+    }
+
+    #[test]
+    fn split_32bit_exec_writes_preserve_high_dword_for_constants_and_opaque_masks() {
+        // Constant split write: s_mov_b32 exec_lo, 0; s_mov_b32 exec_hi, -1; v_add_nc_u32 v2, 1, v2;
+        // s_mov_b32 exec_lo, -1; s_mov_b32 exec_hi, -1; v_add_nc_u32 v2, 1, v2; s_endpgm
+        let p = build(
+            &[
+                0xBEFE_0380, // s_mov_b32 exec_lo, 0
+                0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+                0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+                0xBEFE_03C1, // s_mov_b32 exec_lo, -1
+                0xBEFF_03C1, // s_mov_b32 exec_hi, -1
+                0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s = structure(&p).unwrap();
+        let upper_guard = s.guards[0][2].expect("upper-half guard");
+        assert_eq!(
+            s.bools.support(upper_guard),
+            vec![Atom::Constant(0xFFFF_FFFF_0000_0000)]
+        );
+        assert_eq!(
+            s.guards[0][5], None,
+            "exec_lo = -1 & exec_hi = -1 simplifies to Bool::TRUE (unguarded)"
+        );
+
+        // Runtime split write: s_mov_b32 exec_lo, s0; s_mov_b32 exec_hi, s1; v_add_nc_u32 v2, 1, v2; s_endpgm
+        let p2 = build(
+            &[
+                0xBEFE_0300, // s_mov_b32 exec_lo, s0
+                0xBEFF_0301, // s_mov_b32 exec_hi, s1
+                0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let s2 = structure(&p2).unwrap();
+        let lo = p2.blocks[0].insts[0].write(Reg::S(EXEC)).unwrap();
+        let hi = p2.blocks[0].insts[1].write(Reg::S(EXEC + 1)).unwrap();
+        let dyn_guard = s2.guards[0][2].expect("runtime opaque guard");
+        assert_eq!(
+            s2.bools.support(dyn_guard),
+            vec![Atom::Opaque(lo, Some(hi))]
         );
     }
 }

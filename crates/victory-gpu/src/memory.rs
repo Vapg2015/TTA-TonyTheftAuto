@@ -91,15 +91,19 @@ pub const DEFAULT_PREMAP_MIB: u64 = 8;
 /// calls kernel `VirtualQuery` on hot paths.
 static ALLOCATIONS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
-/// Records committed title memory `[start, start + len)` for raw-address
-/// extent pre-mapping (merging adjacent or overlapping intervals).
-pub fn title_memory_alloc(start: u64, len: u64) {
+/// Reserved title address ranges reported by `XMemVirtualAlloc(MEM_RESERVE)`.
+/// Kept separate from [`ALLOCATIONS`] so `plan_premap_cells` only pre-maps
+/// committed regions, while [`is_tracked_title`] still recognizes pages that
+/// the title later commits inside a reservation via `kernel32!VirtualAlloc`.
+static RESERVATIONS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+fn interval_insert(table: &Mutex<BTreeMap<u64, u64>>, start: u64, len: u64) {
     if start == 0 || len == 0 {
         return;
     }
     let mut new_start = start;
     let mut new_end = start.saturating_add(len);
-    let mut map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((&k, &v)) = map.range(..=start).next_back()
         && v >= start
     {
@@ -118,14 +122,12 @@ pub fn title_memory_alloc(start: u64, len: u64) {
     map.insert(new_start, new_end);
 }
 
-/// Removes unmapped or freed title memory `[start, start + len)` from the
-/// raw-address allocation table, splitting any containing interval cleanly.
-pub fn title_memory_free(start: u64, len: u64) {
+fn interval_remove(table: &Mutex<BTreeMap<u64, u64>>, start: u64, len: u64) {
     if len == 0 {
         return;
     }
     let end = start.saturating_add(len);
-    let mut map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
     let mut hit: Vec<(u64, u64)> = Vec::new();
     if let Some((&k, &v)) = map.range(..start).next_back()
         && v > start
@@ -144,17 +146,51 @@ pub fn title_memory_free(start: u64, len: u64) {
     }
 }
 
+fn interval_extent(table: &Mutex<BTreeMap<u64, u64>>, address: u64) -> Option<(u64, u64)> {
+    let map = table.lock().unwrap_or_else(|e| e.into_inner());
+    map.range(..=address)
+        .next_back()
+        .filter(|&(_, &end)| end > address)
+        .map(|(&start, &end)| (start, end - start))
+}
+
+/// Records committed title memory `[start, start + len)` for raw-address
+/// extent pre-mapping (merging adjacent or overlapping intervals).
+pub fn title_memory_alloc(start: u64, len: u64) {
+    interval_insert(&ALLOCATIONS, start, len);
+}
+
+/// Removes unmapped or freed title memory `[start, start + len)` from the
+/// raw-address allocation table, splitting any containing interval cleanly.
+pub fn title_memory_free(start: u64, len: u64) {
+    interval_remove(&ALLOCATIONS, start, len);
+}
+
+/// Records a reserved title address range `[start, start + len)` from
+/// `XMemVirtualAlloc(MEM_RESERVE)` so pages later committed inside it via
+/// `kernel32!VirtualAlloc` are recognized as valid title memory once committed.
+pub fn title_memory_reserve(start: u64, len: u64) {
+    interval_insert(&RESERVATIONS, start, len);
+}
+
+/// Removes a released reservation range `[start, start + len)`.
+pub fn title_memory_unreserve(start: u64, len: u64) {
+    interval_remove(&RESERVATIONS, start, len);
+}
+
 /// Returns the containing `(start, len)` span for `address` from either
 /// registered D3D12 title buffers or committed title memory allocations.
 pub fn allocation_extent(address: u64) -> Option<(u64, u64)> {
     if let Some(span) = crate::shadow::extent(address) {
         return Some(span);
     }
-    let map = ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    map.range(..=address)
-        .next_back()
-        .filter(|&(_, &end)| end > address)
-        .map(|(&start, &end)| (start, end - start))
+    interval_extent(&ALLOCATIONS, address)
+}
+
+/// Returns whether `address` falls inside any tracked title D3D12 buffer,
+/// committed XMem allocation, or XMem virtual reservation.
+pub fn is_tracked_title(address: u64) -> bool {
+    allocation_extent(address).is_some() || interval_extent(&RESERVATIONS, address).is_some()
 }
 
 fn premap_max_bytes() -> u64 {
@@ -339,7 +375,9 @@ struct MapStats {
     from_root: u32,
     from_const: u32,
     from_fault: u32,
+    rejected_uncommitted: u64,
     rejected_non_title: u64,
+    first_rejected_non_title: Option<u64>,
     rejected_commit: u64,
 }
 
@@ -363,6 +401,10 @@ struct Memory {
     clean_frames: u32,
     /// True once auto-quarantine has graduated to full writeback (for log transitions).
     writeback_live: bool,
+    /// True right after auto-quarantine graduates so the next writeback-enabled
+    /// list forces a clean CPU -> copy + VRAM refresh of every numbered copy
+    /// before declaring `gpu_writes`, purging any stale quarantined writes.
+    resync_pending: bool,
     /// Copy attribution and guard counters for live diagnostics.
     stats: MapStats,
 }
@@ -404,6 +446,7 @@ impl Memory {
             commit_low: false,
             clean_frames: 0,
             writeback_live: false,
+            resync_pending: false,
             stats: MapStats::default(),
         })
     }
@@ -428,17 +471,21 @@ impl Memory {
         if self.refused.contains(&page) {
             return false;
         }
-        // Speculative root constants and GPU fault readbacks (e.g. null-derived
-        // `0x10000` offsets in quarantine mode) must land inside registered
-        // title buffers or XMem allocations so non-title process memory is
-        // never wrapped in permanent 4 MiB host copies.
-        if require_tracked && allocation_extent(start).is_none() {
-            self.refused.insert(page);
-            self.stats.rejected_non_title += 1;
-            return false;
-        }
+        // Reject uncommitted pages first so null-derived / unmapped addresses
+        // are accounted separately from committed non-title host memory.
         if !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
+            self.stats.rejected_uncommitted += 1;
+            return false;
+        }
+        // Speculative root constants and GPU fault readbacks must land inside
+        // registered title buffers, committed XMem allocations, or XMem virtual
+        // reservations so non-title process memory is never wrapped in 4 MiB
+        // permanent host copies.
+        if require_tracked && !is_tracked_title(start) {
+            self.refused.insert(page);
+            self.stats.rejected_non_title += 1;
+            self.stats.first_rejected_non_title.get_or_insert(start);
             return false;
         }
         // Check copy cap first, then prefer an already-allocated `Shadow`
@@ -523,15 +570,21 @@ impl Memory {
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
                 let (first, len) = shadow.span();
+                let is_window = shadow.is_window();
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    // SAFETY: inside the directory's mapping.
-                    let other = unsafe { self.directory.1.add((at / PAGE) as usize * 2) };
-                    // SAFETY: as above; the offset first, as below.
-                    unsafe {
-                        if other.read() == 0 {
-                            other.add(1).write_volatile((at - first) as u32);
-                            other.write_volatile(n as u32 + 1);
+                    // Do not stamp a 4 MiB loose window over pages belonging to a
+                    // registered D3D12 title buffer, which owns its own `Shadow`
+                    // copy and must not be aliased to a separate loose window.
+                    if !is_window || at == start || crate::shadow::extent(at).is_none() {
+                        // SAFETY: inside the directory's mapping.
+                        let other = unsafe { self.directory.1.add((at / PAGE) as usize * 2) };
+                        // SAFETY: as above; the offset first, as below.
+                        unsafe {
+                            if other.read() == 0 {
+                                other.add(1).write_volatile((at - first) as u32);
+                                other.write_volatile(n as u32 + 1);
+                            }
                         }
                     }
                     at += PAGE;
@@ -589,14 +642,14 @@ impl Memory {
                     added += 1;
                     unmapped_title += 1;
                 } else if self.copy_of(start).is_none()
-                    && allocation_extent(start).is_some()
                     && crate::texture::committed(start as *const u8, PAGE as usize)
+                    && is_tracked_title(start)
                 {
                     unmapped_title += 1;
                 }
             } else if self.copy_of(start).is_none()
-                && allocation_extent(start).is_some()
                 && crate::texture::committed(start as *const u8, PAGE as usize)
+                && is_tracked_title(start)
             {
                 unmapped_title += 1;
             }
@@ -620,10 +673,17 @@ impl Memory {
                     && auto_quarantine_enabled()
                 {
                     self.writeback_live = true;
+                    // Purge any quarantined warmup GPU writes from every numbered
+                    // copy (PC RAM + VRAM) before the first writeback-enabled
+                    // submission diffs or copies them back to live title memory.
+                    for shadow in &self.copies {
+                        shadow.invalidate_for_resync();
+                    }
+                    self.resync_pending = true;
                     tracing::info!(
                         copies = self.copies.len(),
                         clean_frames = self.clean_frames,
-                        "title memory by address: converged with 0 missing title pages; auto-quarantine released for full writeback"
+                        "title memory by address: converged with 0 missing title pages; auto-quarantine released for full writeback (resyncing copies from clean title memory)"
                     );
                 }
             }
@@ -644,7 +704,9 @@ impl Memory {
                     from_root = self.stats.from_root,
                     from_const = self.stats.from_const,
                     from_fault = self.stats.from_fault,
+                    rejected_uncommitted = self.stats.rejected_uncommitted,
                     rejected_non_title = self.stats.rejected_non_title,
+                    first_non_title = format_args!("{:#x}", self.stats.first_rejected_non_title.unwrap_or(0)),
                     rejected_commit = self.stats.rejected_commit,
                     first = format_args!("{:#x}", u64::from(pages[0]) * PAGE),
                     "title memory by address: shaders touched pages that had no copy (those accesses read 0 or were dropped); the copies are made now"
@@ -714,12 +776,23 @@ pub(crate) fn ready(
         m.take_faults(had_prev_frame);
     }
     let numbered = m.copies.len();
-    let bulk_refresh = should_bulk_refresh(
-        is_builder,
+    let effective_writes = allow_raw_memory_writeback(
         writes,
-        crate::pipeline::builder_active(),
-        refresh_all_override(),
+        m.clean_frames,
+        m.commit_low,
+        auto_quarantine_enabled(),
     );
+    let resync_now = m.resync_pending && (effective_writes || is_builder);
+    if resync_now {
+        m.resync_pending = false;
+    }
+    let bulk_refresh = resync_now
+        || should_bulk_refresh(
+            is_builder,
+            writes,
+            crate::pipeline::builder_active(),
+            refresh_all_override(),
+        );
     let mut touched = Vec::new();
     for &address in addresses {
         m.name(address);
@@ -770,18 +843,12 @@ pub(crate) fn ready(
     // lists, refreshing only newly added and explicitly named copies.
     const READ: usize = usize::MAX - 0x6d;
     const WRITE: usize = usize::MAX - 0x6e;
-    let effective_writes = allow_raw_memory_writeback(
-        writes,
-        m.clean_frames,
-        m.commit_low,
-        auto_quarantine_enabled(),
-    );
     let first_read = list.first_use(READ);
     let first_write = effective_writes && list.first_use(WRITE);
     if bulk_refresh {
         for (n, shadow) in m.copies.iter().enumerate() {
             let (start, len) = shadow.span();
-            if first_read || n >= numbered {
+            if resync_now || first_read || n >= numbered {
                 shadow.refresh(list, start, len);
             }
             if effective_writes && (first_write || n >= numbered) {
@@ -892,6 +959,17 @@ mod tests {
         );
         title_memory_free(base, 12 * MIB);
         assert_eq!(allocation_extent(base), None);
+
+        // Reservations track reserved ranges for `is_tracked_title` without
+        // polluting `allocation_extent` (so uncommitted pools are not pre-mapped).
+        let res_base = 0x7c_0000_0000u64;
+        title_memory_unreserve(res_base, 16 * MIB);
+        assert!(!is_tracked_title(res_base + MIB));
+        title_memory_reserve(res_base, 16 * MIB);
+        assert_eq!(allocation_extent(res_base + MIB), None);
+        assert!(is_tracked_title(res_base + MIB));
+        title_memory_unreserve(res_base, 16 * MIB);
+        assert!(!is_tracked_title(res_base + MIB));
     }
 
     #[test]

@@ -257,29 +257,31 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   `mask_dword()` + `widen()` to handle `MASK_ELSEWHERE` with zero barriers. All **5 remaining**
   shadow-mask ray traversal shaders now translate, validate with `dxil.dll`, and create real
   RTX 4070 pipelines (**64/64** `image_bvh*` shaders = 100%).
-- **Bounded raw 40-bit allocation extent pre-mapping, commit-headroom guard, traversal refresh
-  dedup & fault-aware auto-quarantine (`victory-gpu/src/{memory.rs, shadow.rs, pipeline.rs,
-  draw.rs, lib.rs}`, `victory-hle/src/modules/xmem.rs`):**
-  Connected `memory.rs` to registered D3D12 buffer extents (`shadow::extent`), an O(log N)
-  merged interval table (`title_memory_alloc` / `title_memory_free`), and `USER_VIEW_ADDRESS`
-  addresses. Across live RTX 4070 sessions (Round 3 Quarantine 8 min + Round 4 Full Mode 9 min):
-  **0 crashes, 0 errors, 0 GPU hangs, 0 device losses, 53/53 BVH builder pipelines active
-  (`dropped: 350 -> 4–5/frame`), major interior lighting improvement, character arms restored,
-  and 0 colored-dot face artifacts**. Round 4 verified `should_bulk_refresh()` live: even at
-  `640` copies, submit-thread `copies` fell **-44%** (`90.6–125.5 -> 49.7–69.8 ms`), `watches`
-  fell nearly **-50%** (`13.2–14.1 -> 7.1–7.9 GB`), and `usual frame` improved to `110–139 ms`.
-  Because `limit=640` stopped just **10–11 pages** shy of zero (`maxPriv` only `+88 MB` vs `384`,
-  zero extra loose windows) and Frame 1 paused at `copies=34` (`unmapped_title=764`), Round 5
-  raises **`DEFAULT_MAX_COPIES = 960`** and `MAX_FAULT_COPIES_PER_FRAME = 128`, adds zero-commit
-  `shadow::existing()` lookup bypassing `commit_floor` for already-resident copies, and frees
-  +1.0 GB dedicated VRAM for textures (`VICTORY_CARD_WINDOWS_MB=512`, `VICTORY_CARD_BUFFERS_MB=768`)
-  to target stretched character spikes (partial-map VRAM writes) and cutscene texture eviction.
-- **Added 16 Phase 5 tests (4 GPU/DXIL unit tests in `victory-shader`, 7 unit tests in
-  `victory-gpu` + 5 integration tests in `tests/phase5_ray_tracing.rs`)** and documented
-  architecture, live benchmarks, and switches in
-  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 5 live RTX 4070 Full Mode
-  0-fault convergence, auto-quarantine release, spike elimination, and cutscene texture recovery
-  remain pending user re-run.]`
+- **Bounded raw 40-bit allocation/reservation tracking, race-free relay writeback, post-quarantine
+  resync & split-`EXEC` hardening (`victory-gpu/src/{memory.rs, shadow.rs, inplace.rs, pipeline.rs,
+  draw.rs, lib.rs}`, `victory-shader/src/{structure.rs, emit/lower.rs}`, `victory-hle/src/modules/xmem.rs`):**
+  Connected `memory.rs` to registered D3D12 buffer extents (`shadow::extent`), merged committed
+  intervals (`title_memory_alloc`), XMem virtual reservations (`title_memory_reserve` /
+  `is_tracked_title`, checked after `committed()`), and `USER_VIEW_ADDRESS`, while preventing 4 MiB
+  loose windows (`Shadow::is_window`) from aliasing registered D3D12 buffer pages in the directory.
+  Live runs verified `should_bulk_refresh()` (`-44%` submit `copies`, `110–139 ms` usual frames)
+  and `DEFAULT_MAX_COPIES = 960` (`883/960` copies, `4,109 MB` free commit, `0` out-of-room VRAM
+  passes with +1.0 GB texture headroom). Round 6 fixes the post-loading Full Mode crash (2.3 s
+  after auto-quarantine release) with three core hardening changes: (1) `merge_piece_runs()` +
+  `inplace::write_own_runs()` + `Shadow::put_back_own_runs()` align `relay_merge`,
+  `card_merge_relay`, and `card_merge` with `back_piece` (CPU-wins on concurrent same-byte writes
+  and writing strictly GPU-changed runs instead of 64 KiB contiguous stretches); (2)
+  `Shadow::invalidate_for_resync()` forces a clean CPU -> RAM/VRAM + `card.before` rehash on every
+  numbered copy upon auto-quarantine graduation (purging stale warmup GPU writes that previously
+  caused a `390,177 changed runs` spike); (3) `Atom::Opaque(Value, Option<Value>)`, constant
+  64-bit folding for split `s_mov_b32 exec_lo/hi`, and `Fields::Flat` in `writes_uavs` eliminate
+  opaque-mask drops (`0 on opaque masks` across 52/52 BVH shaders).
+- **Added 21 Phase 5 tests (7 in `victory-shader` incl. 4 hardware RTX 4070 GPU tests, 8 in
+  `victory-gpu` + 6 integration tests in `tests/phase5_ray_tracing.rs`; workspace total: 656
+  passed, 0 failed, 12 ignored)** and documented architecture, live benchmarks, and switches in
+  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 6 live RTX 4070 Full Mode
+  post-resync stability, spike elimination, and interior/exterior RT lighting remain pending user
+  re-run.]`
 
 ### Newest (2026-11-25, night UTC)
 

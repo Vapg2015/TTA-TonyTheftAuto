@@ -7,7 +7,8 @@
 use victory_gpu::{
     AUTO_QUARANTINE_CLEAN_FRAMES, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES, DEFAULT_PREMAP_MIB,
     allocation_extent, allow_raw_memory_writeback, code_stores_raw_memory, has_commit_headroom,
-    plan_premap_cells, should_bulk_refresh, title_memory_alloc, title_memory_free,
+    is_tracked_title, plan_premap_cells, should_bulk_refresh, title_memory_alloc,
+    title_memory_free, title_memory_reserve, title_memory_unreserve,
 };
 use victory_shader::emit::{
     MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_VIEW_ADDRESSES,
@@ -176,4 +177,23 @@ fn traversal_skips_bulk_refresh_and_auto_quarantine_gates_full_mode_until_conver
         true
     ));
     assert!(allow_raw_memory_writeback(true, 0, true, false));
+}
+
+#[cfg(windows)]
+#[test]
+fn xmem_virtual_reservations_are_tracked_without_polluting_premap_extents() {
+    const MIB: u64 = 1 << 20;
+    let base = 0x19_0000_0000u64;
+    title_memory_free(base, 32 * MIB);
+    title_memory_unreserve(base, 32 * MIB);
+
+    assert!(!is_tracked_title(base + 4 * MIB));
+    title_memory_reserve(base, 32 * MIB);
+    // Reserved-only range is recognized as title memory once a page is committed,
+    // without causing `allocation_extent` to pre-map uncommitted 4 MiB cells.
+    assert!(is_tracked_title(base + 4 * MIB));
+    assert_eq!(allocation_extent(base + 4 * MIB), None);
+
+    title_memory_unreserve(base, 32 * MIB);
+    assert!(!is_tracked_title(base + 4 * MIB));
 }
