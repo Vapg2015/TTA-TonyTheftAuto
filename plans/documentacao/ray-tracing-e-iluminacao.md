@@ -60,7 +60,14 @@ Na arquitetura de ray tracing descrita em [`docs/fork-ray-tracing.md`](../../doc
   - **Correções cirúrgicas aplicadas em `crates/victory-gpu/src/{pipeline.rs, draw.rs, memory.rs}`:**
     1. **Classificação dedicada `code_stores_raw_memory` (`Translated::memory_stores` em `pipeline.rs` + `draw.rs`):** apenas shaders cujo bytecode GFX10 executa `store`/`atomic` em `Encoding::Global | Flat | Smem` (excluindo `scratch`) marcam `memory.rs` como `gpu_writes`; shaders `image_bvh*` read-only em `SLOT_MEMORY` deixam de disparar copy-back sobre as janelas de 4 MiB (eliminando o overhead de 329–418 ms/frame), `STORES.set(t.stores && !quarantined)` protege table UAVs, e `quarantine_active()` bloqueia 100% do copy-back em `memory::ready()` quando `VICTORY_BVH_QUARANTINE=1`.
     2. **Separação estrita entre endereços autoritativos e especulativos (`name` vs `name_speculative` vs `take_faults`):** `Root::View` e `USER_VIEW_ADDRESS` em buffers D3D12 já registrados (`shadow::extent`) mapeiam apenas aquele buffer em 1 cópia; endereços autoritativos em memória solta usam `plan_premap_cells()` com teto padrão **`DEFAULT_PREMAP_MIB = 8` MiB**; constantes especulativas e `take_faults()` exigem `allocation_extent(start).is_some()` (`require_tracked = true`) e mapeiam 1 célula/buffer com teto de **`MAX_FAULT_COPIES_PER_FRAME = 64`** (convergindo ~89 páginas indiretas em 2 frames).
-    3. **Limites calibrados para 32 GB + pagefile dinâmico:** `DEFAULT_MAX_COPIES = 384` (`VICTORY_MEMORY_MAX_COPIES`, ~1,5 GiB máx., folga confortável acima das ~185 cópias do prólogo), `DEFAULT_COMMIT_FLOOR_MIB = 256` (`VICTORY_MEMORY_COMMIT_FLOOR_MB`, abaixo da folga ociosa de ~550 MiB do Windows, mas freio rígido antes de `0 MB`), checados **antes** de `shadow::find()`, com telemetria `MapStats`.
+    3. **Limites calibrados e otimização da thread de submissão + auto-quarentena por fault (Rodada 4):**
+       - Na Rodada 3 ao vivo (8 minutos completos de mundo 3D com **0 crashes, 0 erros, 0 GPU hangs, `compared after submissions: 0 ranges`**, grande melhora na iluminação interna dos ambientes e 0 pontos coloridos nos rostos), foram observados dois gargalos residuais:
+         1. `memory.rs` atingiu o limite `384` em apenas 7 segundos (`from_root=168`, `from_const=26`, `from_fault=190`), deixando `100–257` páginas de BVH por frame retornando zeros (explicando NPCs ainda sem iluminação interna), embora o PC ainda mantivesse `1,9–2,4 GB` de commit livre.
+         2. Listas de traversal somente-leitura (~8–10 submissões/frame) chamavam `shadow.refresh()` sobre todas as `384` cópias (`1,54 GiB`), elevando `refreshes` de `17,2 -> 39,3 GB/frame` e `watches` de `20,2 -> 46,7 ms` (**98,8% inalterados!**), somando `+60–80 ms/frame` na thread de submissão (`copies: 33,7 -> 90,6–125,5 ms`) e atrasando o streaming de texturas (`7.663–8.756 waiting`, `11.581 passed over unmapped`).
+       - **Correções da Rodada 4:**
+         - `DEFAULT_MAX_COPIES` elevado de `384` para **`640`** (~2,5 GiB máx., ainda protegido por `DEFAULT_COMMIT_FLOOR_MIB = 256` MiB e `MAX_FAULT_COPIES_PER_FRAME = 64`).
+         - **`should_bulk_refresh()` (`VICTORY_MEMORY_REFRESH_ALL=1` para reverter):** quando o BVH builder está ativo (`pipeline::builder_active()`), apenas listas do builder ou escritoras (`memory_stores`) executam refresh em lote sobre todas as cópias; listas de traversal somente-leitura atualizam apenas cópias recém-adicionadas e cópias nomeadas diretamente pelo dispatch (`addresses`/`constants`), cortando ~8–10×/frame de scans `GetWriteWatch` redundantes.
+         - **Auto-quarentena sensível a faults para o Modo Completo (`allow_raw_memory_writeback()`, `VICTORY_BVH_AUTO_QUARANTINE=1` padrão, `0` desativa):** no Modo Completo (`VICTORY_BVH_BUILDER=1` sem quarentena manual), o copy-back do builder (`tables`, `root_uav` e `SLOT_MEMORY`) fica retido automaticamente até que ocorram **`AUTO_QUARANTINE_CLEAN_FRAMES = 2`** frames consecutivos sem nenhuma página committed do título faltando em `take_faults()` (e com `!commit_low`), impedindo que frames iniciais incompletos ou picos de streaming gravem offsets inválidos na RAM CPU do título.
 
 ---
 
@@ -70,9 +77,11 @@ Na arquitetura de ray tracing descrita em [`docs/fork-ray-tracing.md`](../../doc
 | :--- | :--- | :--- |
 | `VICTORY_BVH_BUILDER` | `0` (opt-in) | `1` habilita os 52 pipelines do construtor de BVH (regra *all-or-none*, agora 52/52 criados em `wave32`). |
 | `VICTORY_BVH_QUARANTINE` | `0` (opt-in) | `1` executa todos os 52 estágios do builder na GPU isolando 100% das escritas (table UAV, root UAV e `SLOT_MEMORY`) nas cópias host sem copiar de volta para a RAM CPU do título. |
+| `VICTORY_BVH_AUTO_QUARANTINE` | `1` (on) | No Modo Completo (`VICTORY_BVH_BUILDER=1`), retém automaticamente o copy-back do builder até 2 frames consecutivos sem páginas committed do título faltando em `memory.rs` (`0` desativa). |
 | `VICTORY_MEMORY_PREMAP_MB` | `8` | Limite máximo (em MiB) pré-mapeado por endereço raw autoritativo em memória solta (`0` = modo legado de 2 células de 4 MiB). |
-| `VICTORY_MEMORY_MAX_COPIES` | `384` | Teto de cópias permanentes numeradas em `memory.rs` (`1..=1023`), evitando explosão de janelas soltas de 4 MiB sem estrangular o prólogo (~185 cópias). |
+| `VICTORY_MEMORY_MAX_COPIES` | `640` | Teto de cópias permanentes numeradas em `memory.rs` (`1..=1023`), dando folga acima do teto de 384 atingido em 7 s na Rodada 3. |
 | `VICTORY_MEMORY_COMMIT_FLOOR_MB` | `256` | Margem mínima (em MiB) de commit livre do Windows preservada antes de `memory.rs` alocar novas cópias (`0` desativa). |
+| `VICTORY_MEMORY_REFRESH_ALL` | `0` (off) | `1` restaura o refresh em lote de todas as cópias de `memory.rs` também nas listas de traversal somente-leitura. |
 
 ---
 
@@ -85,16 +94,17 @@ Na arquitetura de ray tracing descrita em [`docs/fork-ray-tracing.md`](../../doc
   - `dynamic_resource_heap_descriptor_address_uses_view_address_table` — valida emissão de `SLOT_VIEW_ADDRESSES` em `root_srvs` + `dxil.dll`.
   - `native_wave32_mask_elsewhere_widens_without_barriers` — valida `MASK_ELSEWHERE` com widening sem barreiras e execução no hardware RTX 4070 (`popcount(~exec_lo) == 22`).
 - `victory-gpu`:
-  - `memory::tests` (5 testes unitários): `plan_premap_cells`, merge/split de `ALLOCATIONS`, `has_commit_headroom` e constantes padrão (`8 / 384 / 256`).
-  - `pipeline::raw_memory_store_tests` (1 teste unitário): valida `code_stores_raw_memory` distinguindo `global_load_dword + buffer_store_dword` (traversal read-only → `false`) e `scratch_store_dword` (`false`) de `global_store_dword` / `global_atomic_add` (builder → `true`).
-- `tests/phase5_ray_tracing.rs`: 4 testes de integração de regressão na suíte raiz `/tests`.
+  - `memory::tests` (6 testes unitários): `plan_premap_cells`, merge/split de `ALLOCATIONS`, `has_commit_headroom`, constantes padrão (`8 / 640 / 256`), `should_bulk_refresh` e `allow_raw_memory_writeback`.
+  - `pipeline::raw_memory_store_tests` (1 teste unitário): valida `code_stores_raw_memory` distinguindo traversal read-only e `scratch` de `global_store`/`global_atomic`.
+- `tests/phase5_ray_tracing.rs`: 5 testes de integração de regressão na suíte raiz `/tests`.
 - Validação offline `victory translate --validate --pipelines` (`VICTORY_HOST_MAX_WAVE=32`): **52/52** programas compute do builder + **5/5** programas de shadow-mask ray traversal validados no `dxil.dll` e com pipelines D3D12 criados na RTX 4070.
 
-### Validado ao Vivo na RTX 4070 (Rodadas 1 e 2 — Quarentena, `live-run-phase5-quarantine.log`):
-- **Ativação completa dos pipelines do builder confirmada em runtime (Rodadas 1 e 2):** `the ray-tracing structure builder runs: all of its programs have host pipelines pipelines=53` — **0 travamentos de GPU, 0 `device removed`, 0 falhas de tradução em shaders de BVH ou shadow-mask**.
-- **Rodada 1:** crash por OOM de commit (`321 -> 0 MB left to commit`, `copies=402 -> 645`) corrigido na Rodada 2 (na Rodada 2 o OOM desapareceu, `copies=185`, `rejected_non_title=1.616`, `1,85 GB` de commit livre).
-- **Rodada 2:** diagnosticado vazamento de `VICTORY_BVH_QUARANTINE=1` via shaders de traversal (`compared after submissions: 0 -> 136 ranges`, `copy-back 329–418 ms/frame`) combinado com inanição de 15 s de `memory.rs` (`copies=0`, `rejected_commit=116.200`) pelo piso de `1024 MiB` acima da folga ociosa do pagefile dinâmico do Windows (`~552 MiB`) — ambos corrigidos na Rodada 3.
+### Validado ao Vivo na RTX 4070 (Rodadas 1–3 — Quarentena, `live-run-phase5-quarantine.log`):
+- **Rodada 3 (8 minutos completos em mundo 3D — 100% estável):**
+  - **0 crashes, 0 erros, 0 panics, 0 GPU hangs, 0 `device removed`**; `the ray-tracing structure builder runs: all of its programs have host pipelines pipelines=53`; `dropped` caiu `-98,6%` (`350/frame -> 4–5/frame`).
+  - **`compared after submissions: 0 ranges`** em toda a sessão (confirmando o isolamento total da quarentena e o fim do copy-back espúrio de `+329–418 ms/frame` em traversal).
+  - **Progresso visual confirmado:** grande melhora na iluminação interna dos ambientes e **0 rostos com pontos coloridos**; commit livre estável em `1,90–2,41 GB` (`minCommit = 337 MB`, pico privado `26,4 GB`).
+  - **Gargalos medidos e endereçados na Rodada 4:** `limit=384` atingido em 7 s (deixando `100–257` páginas BVH zeradas — explicando NPCs parcialmente sem iluminação interna) e refresh em lote nas listas de traversal (`refreshes 17,2 -> 39,3 GB/frame`, `watches 20,2 -> 46,7 ms` com `98,8%` inalterado, `+60–80 ms/frame` em `copies` desacelerando o streaming de texturas — `7.663–8.756 waiting`, `11.581 passed over unmapped`, corpos/membros sem carregar e demora em texturas de ambiente).
 
-### `[INCERTEZA]` Pendente de Reexecução ao Vivo pelo Usuário (Rodada 3):
-- `[INCERTEZA]` Estabilidade ao vivo da Rodada 3 em modo quarentena (`VICTORY_BVH_BUILDER=1` + `VICTORY_BVH_QUARANTINE=1`) confirmando `compared after submissions: 0 ranges` nas janelas de `memory.rs`, convergência rápida de `copies` (`pages -> 0`), 0 crashes e comportamento visual da iluminação/sombras a partir das cópias host.
-- `[INCERTEZA]` Estabilidade, qualidade visual e impacto de frame-time/VRAM no modo completo (`VICTORY_BVH_BUILDER=1` sem quarentena).
+### `[INCERTEZA]` Pendente de Execução ao Vivo pelo Usuário (Rodada 4 — Etapa 2 Modo Completo):
+- `[INCERTEZA]` Estabilidade, convergência de `copies` (≤ 640 sem atingir o teto), transição da auto-quarentena (`auto-quarantine released for full writeback`), redução do tempo de `copies` na thread de submissão e qualidade visual completa (iluminação de NPCs, carregamento de corpos/braços/pernas e ambientes) no **Modo Completo** (`run-phase5-full.ps1`).

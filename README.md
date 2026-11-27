@@ -257,28 +257,31 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   `mask_dword()` + `widen()` to handle `MASK_ELSEWHERE` with zero barriers. All **5 remaining**
   shadow-mask ray traversal shaders now translate, validate with `dxil.dll`, and create real
   RTX 4070 pipelines (**64/64** `image_bvh*` shaders = 100%).
-- **Bounded raw 40-bit allocation extent pre-mapping, commit-headroom guard & raw-memory store
-  isolation (`victory-gpu/src/{memory.rs, shadow.rs, pipeline.rs, draw.rs, lib.rs}`,
-  `victory-hle/src/modules/xmem.rs`):**
+- **Bounded raw 40-bit allocation extent pre-mapping, commit-headroom guard, traversal refresh
+  dedup & fault-aware auto-quarantine (`victory-gpu/src/{memory.rs, shadow.rs, pipeline.rs,
+  draw.rs, lib.rs}`, `victory-hle/src/modules/xmem.rs`):**
   Connected `memory.rs` to registered D3D12 buffer extents (`shadow::extent`), an O(log N)
   merged interval table (`title_memory_alloc` / `title_memory_free`), and `USER_VIEW_ADDRESS`
-  addresses. Across live Quarantine Rounds 1–2 on the RTX 4070, all **53/53 BVH builder pipelines
-  activated cleanly with 0 GPU hangs or shader failures**. Round 2 eliminated Round 1's OS commit
-  OOM (`copies=185`, `rejected_non_title=1,616`, `1.85 GB` free commit), and exposed two further
-  bugs fixed in Round 3: (a) read-only ray-traversal shaders (`image_bvh*` storing only to normal
-  `Mubuf`/image outputs) previously passed `writes = true` to `memory::ready()`, triggering
-  `gpu_writes` across all `136` 4 MiB loose windows (`+329–418 ms/frame` copy-back) and leaking
-  quarantined builder writes back into CPU title memory — fixed via dedicated
-  `code_stores_raw_memory()` (`Translated::memory_stores`), `STORES.set(t.stores && !quarantined)`,
-  and `!quarantine_active()` gating; (b) `DEFAULT_COMMIT_FLOOR_MIB = 1024` starved `memory.rs` at
-  `copies = 0` for 15 s under Windows' ~552 MiB dynamic-pagefile cushion, so Round 3 tuned safe
-  defaults to `DEFAULT_PREMAP_MIB = 8`, `DEFAULT_MAX_COPIES = 384`, `DEFAULT_COMMIT_FLOOR_MIB = 256`,
-  and `MAX_FAULT_COPIES_PER_FRAME = 64`.
-- **Added 14 Phase 5 tests (4 GPU/DXIL unit tests in `victory-shader`, 6 unit tests in
-  `victory-gpu` + 4 integration tests in `tests/phase5_ray_tracing.rs`)** and documented
+  addresses. Across live Quarantine Rounds 1–3 on the RTX 4070: Round 3 ran **8 full minutes of
+  3D gameplay with 0 crashes, 0 errors, 0 GPU hangs, 0 device losses, 53/53 BVH builder
+  pipelines active (`dropped: 350 -> 4–5/frame`), `compared after submissions: 0 ranges` (via
+  `code_stores_raw_memory()` / `Translated::memory_stores`), major interior lighting improvement,
+  and 0 colored-dot face artifacts**, while maintaining `1.9–2.4 GB` free OS commit. Round 3 logs
+  revealed two remaining bottlenecks addressed in Round 4: (a) `DEFAULT_MAX_COPIES = 384` filled
+  in 7 s (leaving `100–257` BVH pages/frame zeroed and some NPC bodies unlit) -> raised to
+  **`DEFAULT_MAX_COPIES = 640`** (still guarded by `DEFAULT_COMMIT_FLOOR_MIB = 256`); (b) read-only
+  traversal lists redundantly bulk-refreshed all `384` copies ~10×/frame (`watches 20.2 -> 46.7 ms`,
+  `98.8%` unchanged, `+60–80 ms/frame` in `copies`) -> added `should_bulk_refresh()` skipping
+  bulk refreshes on read-only traversal lists while the builder is active (`VICTORY_MEMORY_REFRESH_ALL=1`
+  override); (c) added fault-aware auto-quarantine (`allow_raw_memory_writeback()`,
+  `VICTORY_BVH_AUTO_QUARANTINE=1` default) holding Full Mode CPU copy-back until 2 consecutive
+  clean zero-missing-title-page frames so incomplete builds never corrupt title CPU memory.
+- **Added 16 Phase 5 tests (4 GPU/DXIL unit tests in `victory-shader`, 7 unit tests in
+  `victory-gpu` + 5 integration tests in `tests/phase5_ray_tracing.rs`)** and documented
   architecture, live diagnoses, and switches in
-  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 3 live RTX 4070 quarantine
-  and full ray-traced lighting verification remain pending user re-run.]`
+  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 4 live RTX 4070 Full Mode
+  ray-traced lighting, NPC body illumination/textures, and submit-thread savings remain pending
+  user execution.]`
 
 ### Newest (2026-11-25, night UTC)
 

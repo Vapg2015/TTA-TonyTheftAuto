@@ -59,16 +59,20 @@ use crate::shadow::Shadow;
 const COPIES: u32 = 1023;
 /// Default soft cap on numbered raw-memory copies (`VICTORY_MEMORY_MAX_COPIES`,
 /// clamped to `1..=COPIES`): bounds permanent non-evictable 4 MiB loose
-/// windows to ~1.5 GiB on 32 GB hosts instead of up to 4 GiB, while leaving
-/// ample room above the ~185 copies observed in the prologue so the BVH builder
-/// is never starved mid-build.
-pub const DEFAULT_MAX_COPIES: u32 = 384;
+/// windows to ~2.5 GiB on 32 GB hosts instead of up to 4 GiB, giving ample
+/// headroom above the 384-copy cap hit in 7 s of prologue gameplay so NPC
+/// BLASes and probes stop reading zeros.
+pub const DEFAULT_MAX_COPIES: u32 = 640;
 /// Minimum Windows system commit headroom (in MiB) kept free before `memory.rs`
 /// allocates new raw-memory copies (`VICTORY_MEMORY_COMMIT_FLOOR_MB`; `0`
 /// disables). Sized below Windows' system-managed pagefile idle cushion
 /// (~500-1000 MiB) so normal runs do not starve `memory.rs` at `copies=0`,
 /// while still acting as a hard brake before OS commit hits 0 MiB.
 pub const DEFAULT_COMMIT_FLOOR_MIB: u64 = 256;
+/// Consecutive frames with zero missing committed title pages required before
+/// fault-aware auto-quarantine graduates Full Mode (`VICTORY_BVH_BUILDER=1`)
+/// to CPU copy-back (`VICTORY_BVH_AUTO_QUARANTINE=0` disables).
+pub const AUTO_QUARANTINE_CLEAN_FRAMES: u32 = 2;
 /// Maximum new raw-memory copies allocated from GPU fault readbacks in a
 /// single frame: fast enough to converge ~89 indirect-pointer pages within 2
 /// frames while capping sudden fault spikes.
@@ -194,6 +198,63 @@ pub fn has_commit_headroom(free_commit_bytes: u64, floor_bytes: u64) -> bool {
     floor_bytes == 0 || free_commit_bytes >= floor_bytes
 }
 
+/// Pure policy deciding whether `memory::ready()` should bulk-refresh every
+/// numbered copy on this command list.
+///
+/// While the BVH builder is active, builder/writing lists refresh all copies
+/// once per list before building; read-only ray-traversal lists later in the
+/// frame refresh only newly added or explicitly named copies, eliminating
+/// ~8-10x/frame redundant `GetWriteWatch` scans (~8-14 GB/frame unchanged).
+/// `VICTORY_MEMORY_REFRESH_ALL=1` forces bulk refresh on every list.
+pub fn should_bulk_refresh(
+    is_builder: bool,
+    writes: bool,
+    builder_active: bool,
+    refresh_all_override: bool,
+) -> bool {
+    refresh_all_override || is_builder || writes || !builder_active
+}
+
+/// Pure policy deciding whether raw-memory GPU writes should be copied back to
+/// title CPU memory on this frame. With `auto_quarantine` enabled (default),
+/// writeback waits until [`AUTO_QUARANTINE_CLEAN_FRAMES`] consecutive frames
+/// complete with zero missing committed title pages and healthy OS commit,
+/// preventing incomplete first-frame BVH builds from writing bad offsets over
+/// neighboring title objects.
+pub fn allow_raw_memory_writeback(
+    requested_writes: bool,
+    clean_frames: u32,
+    commit_low: bool,
+    auto_quarantine: bool,
+) -> bool {
+    requested_writes
+        && (!auto_quarantine || (!commit_low && clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES))
+}
+
+fn refresh_all_override() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| {
+        std::env::var_os("VICTORY_MEMORY_REFRESH_ALL").is_some_and(|v| v == "1")
+    })
+}
+
+fn auto_quarantine_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_AUTO_QUARANTINE").is_none_or(|v| v != "0")
+    })
+}
+
+/// Lock-free mirror of whether `Memory` has converged with zero missing
+/// committed title pages for [`AUTO_QUARANTINE_CLEAN_FRAMES`] frames.
+static WRITEBACK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether fault-aware auto-quarantine is currently holding back BVH builder
+/// CPU copy-back while `memory.rs` converges on all indirect-pointer pages.
+pub(crate) fn auto_quarantined() -> bool {
+    auto_quarantine_enabled() && !WRITEBACK_READY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn system_commit_left_bytes() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
@@ -298,6 +359,11 @@ struct Memory {
     refused: std::collections::HashSet<u64>,
     /// True once commit headroom fell below `commit_floor_bytes()` this frame.
     commit_low: bool,
+    /// Consecutive frames observed with zero missing committed title pages and
+    /// healthy commit headroom (gates fault-aware auto-quarantine in Full Mode).
+    clean_frames: u32,
+    /// True once auto-quarantine has graduated to full writeback (for log transitions).
+    writeback_live: bool,
     /// Copy attribution and guard counters for live diagnostics.
     stats: MapStats,
 }
@@ -337,6 +403,8 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             commit_low: false,
+            clean_frames: 0,
+            writeback_live: false,
             stats: MapStats::default(),
         })
     }
@@ -399,6 +467,8 @@ impl Memory {
                     .is_some_and(|left| !has_commit_headroom(left, floor)))
         {
             self.commit_low = true;
+            self.clean_frames = 0;
+            WRITEBACK_READY.store(false, std::sync::atomic::Ordering::Relaxed);
             self.stats.rejected_commit += 1;
             static ONCE_COMMIT: std::sync::Once = std::sync::Once::new();
             ONCE_COMMIT.call_once(|| {
@@ -472,8 +542,19 @@ impl Memory {
         added
     }
 
+    /// Looks up the already-mapped copy index (`0..copies.len()`) for `address`.
+    fn copy_of(&self, address: u64) -> Option<usize> {
+        let page = address / PAGE;
+        if page >= u64::from(MEMORY_PAGES) - 1 {
+            return None;
+        }
+        // SAFETY: inside the directory's mapping.
+        let copy = unsafe { self.directory.1.add(page as usize * 2).read() };
+        copy.checked_sub(1).map(|n| n as usize)
+    }
+
     /// The pages shaders found empty since the last frame.
-    fn take_faults(&mut self) {
+    fn take_faults(&mut self, had_prev_frame: bool) {
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -489,14 +570,59 @@ impl Memory {
         }
         let limit = max_copies();
         let mut added = 0usize;
+        let mut unmapped_title = 0usize;
         for &page in &pages {
-            if added >= MAX_FAULT_COPIES_PER_FRAME || self.commit_low || self.copies.len() >= limit
+            let start = u64::from(page) * PAGE;
+            if added < MAX_FAULT_COPIES_PER_FRAME
+                && !self.commit_low
+                && self.copies.len() < limit
             {
-                break;
+                if self.map(start, true, MapSource::Fault) {
+                    added += 1;
+                    unmapped_title += 1;
+                } else if self.copy_of(start).is_none()
+                    && allocation_extent(start).is_some()
+                    && crate::texture::committed(start as *const u8, PAGE as usize)
+                {
+                    unmapped_title += 1;
+                }
+            } else if self.copy_of(start).is_none()
+                && allocation_extent(start).is_some()
+                && crate::texture::committed(start as *const u8, PAGE as usize)
+            {
+                unmapped_title += 1;
             }
-            if self.map(u64::from(page) * PAGE, true, MapSource::Fault) {
-                added += 1;
+        }
+        if had_prev_frame {
+            if unmapped_title > 0 || self.commit_low {
+                if self.writeback_live && auto_quarantine_enabled() {
+                    tracing::warn!(
+                        unmapped_title,
+                        copies = self.copies.len(),
+                        commit_low = self.commit_low,
+                        "title memory by address: re-engaging fault-aware auto-quarantine until missing title pages map"
+                    );
+                    self.writeback_live = false;
+                }
+                self.clean_frames = 0;
+            } else {
+                self.clean_frames = self.clean_frames.saturating_add(1);
+                if !self.writeback_live
+                    && self.clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES
+                    && auto_quarantine_enabled()
+                {
+                    self.writeback_live = true;
+                    tracing::info!(
+                        copies = self.copies.len(),
+                        clean_frames = self.clean_frames,
+                        "title memory by address: converged with 0 missing title pages; auto-quarantine released for full writeback"
+                    );
+                }
             }
+            WRITEBACK_READY.store(
+                !self.commit_low && self.clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         if !pages.is_empty() {
             // Each is an access that read 0 or was dropped.
@@ -505,6 +631,7 @@ impl Memory {
                 tracing::warn!(
                     pages = pages.len(),
                     added,
+                    unmapped_title,
                     copies = self.copies.len(),
                     from_root = self.stats.from_root,
                     from_const = self.stats.from_const,
@@ -563,6 +690,7 @@ pub(crate) fn ready(
     addresses: &[u64],
     constants: &[u32],
     writes: bool,
+    is_builder: bool,
 ) -> Option<Ready> {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
@@ -571,14 +699,25 @@ pub(crate) fn ready(
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
     if m.frame != frame {
+        let had_prev_frame = m.frame != u64::MAX;
         m.frame = frame;
         m.refused.clear();
         m.commit_low = false;
-        m.take_faults();
+        m.take_faults(had_prev_frame);
     }
     let numbered = m.copies.len();
+    let bulk_refresh = should_bulk_refresh(
+        is_builder,
+        writes,
+        crate::pipeline::builder_active(),
+        refresh_all_override(),
+    );
+    let mut touched = Vec::new();
     for &address in addresses {
         m.name(address);
+        if !bulk_refresh && let Some(n) = m.copy_of(address) {
+            touched.push(n);
+        }
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units. A constant that only looks like one names
@@ -588,10 +727,18 @@ pub(crate) fn ready(
             && (1..=0xFF).contains(&high)
             && c >= 0x1_0000
         {
-            m.name_speculative(u64::from(c) | u64::from(high) << 32);
+            let addr = u64::from(c) | u64::from(high) << 32;
+            m.name_speculative(addr);
+            if !bulk_refresh && let Some(n) = m.copy_of(addr) {
+                touched.push(n);
+            }
         }
         if c >= 0x0100_0000 {
-            m.name_speculative(u64::from(c) << 8);
+            let addr = u64::from(c) << 8;
+            m.name_speculative(addr);
+            if !bulk_refresh && let Some(n) = m.copy_of(addr) {
+                touched.push(n);
+            }
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
@@ -610,20 +757,41 @@ pub(crate) fn ready(
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
     // Once per list, and for copies numbered since: the builder alone
-    // dispatches hundreds of times a frame.
-    // shortcut: a copy another list numbers meanwhile is brought up to date
-    // by that list's submission, which may run after this one's.
+    // dispatches hundreds of times a frame. Read-only traversal lists skip
+    // bulk-refreshing all 384-640 BVH copies already refreshed by the builder
+    // lists, refreshing only newly added and explicitly named copies.
     const READ: usize = usize::MAX - 0x6d;
     const WRITE: usize = usize::MAX - 0x6e;
+    let effective_writes = allow_raw_memory_writeback(
+        writes,
+        m.clean_frames,
+        m.commit_low,
+        auto_quarantine_enabled(),
+    );
     let first_read = list.first_use(READ);
-    let first_write = writes && list.first_use(WRITE);
-    for (n, shadow) in m.copies.iter().enumerate() {
-        let (start, len) = shadow.span();
-        if first_read || n >= numbered {
+    let first_write = effective_writes && list.first_use(WRITE);
+    if bulk_refresh {
+        for (n, shadow) in m.copies.iter().enumerate() {
+            let (start, len) = shadow.span();
+            if first_read || n >= numbered {
+                shadow.refresh(list, start, len);
+            }
+            if effective_writes && (first_write || n >= numbered) {
+                shadow.gpu_writes(list, start, len);
+            }
+        }
+    } else {
+        for shadow in &m.copies[numbered..] {
+            let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
         }
-        if writes && (first_write || n >= numbered) {
-            shadow.gpu_writes(list, start, len);
+        touched.sort_unstable();
+        touched.dedup();
+        for n in touched {
+            if n < numbered {
+                let (start, len) = m.copies[n].span();
+                m.copies[n].refresh(list, start, len);
+            }
         }
     }
     if first_read {
@@ -722,12 +890,48 @@ mod tests {
     fn commit_headroom_guard_respects_floor_and_zero_disable() {
         let floor = DEFAULT_COMMIT_FLOOR_MIB * MIB;
         assert_eq!(DEFAULT_PREMAP_MIB, 8);
-        assert_eq!(DEFAULT_MAX_COPIES, 384);
+        assert_eq!(DEFAULT_MAX_COPIES, 640);
         assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
         assert!(has_commit_headroom(floor, floor));
         assert!(has_commit_headroom(552 * MIB, floor));
         assert!(!has_commit_headroom(floor - 1, floor));
         assert!(!has_commit_headroom(128 * MIB, floor));
         assert!(has_commit_headroom(0, 0));
+    }
+
+    #[test]
+    fn bulk_refresh_and_auto_quarantine_policies_gate_traversal_and_faulted_frames() {
+        // Read-only traversal skips bulk refresh while BVH builder is active,
+        // unless legacy override is requested.
+        assert!(!should_bulk_refresh(false, false, true, false));
+        assert!(should_bulk_refresh(false, false, true, true));
+        // Builder, writers, and builder-off sessions still bulk refresh.
+        assert!(should_bulk_refresh(true, false, true, false));
+        assert!(should_bulk_refresh(false, true, true, false));
+        assert!(should_bulk_refresh(false, false, false, false));
+
+        // Auto-quarantine holds writeback until AUTO_QUARANTINE_CLEAN_FRAMES clean frames
+        // with healthy commit headroom; disabling auto-quarantine allows immediately.
+        assert!(!allow_raw_memory_writeback(true, 0, false, true));
+        assert!(!allow_raw_memory_writeback(true, 1, false, true));
+        assert!(allow_raw_memory_writeback(
+            true,
+            AUTO_QUARANTINE_CLEAN_FRAMES,
+            false,
+            true
+        ));
+        assert!(!allow_raw_memory_writeback(
+            true,
+            AUTO_QUARANTINE_CLEAN_FRAMES,
+            true,
+            true
+        ));
+        assert!(!allow_raw_memory_writeback(
+            false,
+            AUTO_QUARANTINE_CLEAN_FRAMES,
+            false,
+            true
+        ));
+        assert!(allow_raw_memory_writeback(true, 0, true, false));
     }
 }

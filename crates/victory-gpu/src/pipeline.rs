@@ -252,6 +252,18 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     off: false,
 });
 
+/// Lock-free mirror of `BUILDER.whole && !BUILDER.off` so read-only traversal
+/// dispatches can check whether the BVH builder is active in this run without
+/// taking `BUILDER`'s mutex.
+#[cfg(windows)]
+static BUILDER_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the ray-tracing structure builder is actively running in this session.
+#[cfg(windows)]
+pub(crate) fn builder_active() -> bool {
+    BUILDER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
@@ -268,13 +280,6 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
-/// Whether `VICTORY_BVH_QUARANTINE=1` is active globally for this process.
-#[cfg(windows)]
-pub(crate) fn quarantine_active() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
-}
-
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
 /// stays in the host's copies and is not copied back into title memory. A
 /// check for a first run of the whole builder: a stage that stores where
@@ -284,8 +289,9 @@ pub(crate) fn quarantine_active() -> bool {
 /// counters) and gets none, and a copy's pages are overwritten from title
 /// memory when the title writes them.
 #[cfg(windows)]
-pub(crate) fn builder_quarantined(this: This) -> bool {
-    is_builder(this) && quarantine_active()
+pub(crate) fn quarantine_active() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
 #[cfg(windows)]
@@ -381,6 +387,7 @@ pub(crate) fn builder_off(why: &'static str) {
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
     if !b.off {
         b.off = true;
+        BUILDER_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(why, "the ray-tracing structure builder is turned off for the rest of the run: its stages run all or none");
     }
 }
@@ -415,6 +422,7 @@ pub(crate) fn builder_runs() -> bool {
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
     b.whole = true;
+    BUILDER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     true
 }
 

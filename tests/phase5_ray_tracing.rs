@@ -5,9 +5,9 @@
 
 #[cfg(windows)]
 use victory_gpu::{
-    DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES, DEFAULT_PREMAP_MIB, allocation_extent,
-    code_stores_raw_memory, has_commit_headroom, plan_premap_cells, title_memory_alloc,
-    title_memory_free,
+    AUTO_QUARANTINE_CLEAN_FRAMES, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES, DEFAULT_PREMAP_MIB,
+    allocation_extent, allow_raw_memory_writeback, code_stores_raw_memory, has_commit_headroom,
+    plan_premap_cells, should_bulk_refresh, title_memory_alloc, title_memory_free,
 };
 use victory_shader::emit::{
     MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_VIEW_ADDRESSES,
@@ -33,7 +33,7 @@ fn ray_tracing_root_srv_slots_are_distinct_and_non_overlapping() {
 fn raw_memory_premap_covers_full_bvh_allocation_and_bounds_large_pools() {
     const MIB: u64 = 1 << 20;
     assert_eq!(DEFAULT_PREMAP_MIB, 8);
-    assert_eq!(DEFAULT_MAX_COPIES, 384);
+    assert_eq!(DEFAULT_MAX_COPIES, 640);
     assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
 
     // Commit headroom guard preserves >= 256 MiB free OS commit without starving
@@ -141,4 +141,39 @@ fn raw_memory_store_classification_excludes_read_only_ray_traversal_shaders() {
         S_ENDPGM,
     ]);
     assert!(code_stores_raw_memory(&builder_atomic));
+}
+
+#[cfg(windows)]
+#[test]
+fn traversal_skips_bulk_refresh_and_auto_quarantine_gates_full_mode_until_converged() {
+    // While the BVH builder is active, read-only traversal lists do not bulk-refresh
+    // all 640 BVH copies; builder/writer lists and legacy override still bulk-refresh.
+    assert!(!should_bulk_refresh(false, false, true, false));
+    assert!(should_bulk_refresh(true, false, true, false));
+    assert!(should_bulk_refresh(false, true, true, false));
+    assert!(should_bulk_refresh(false, false, false, false));
+    assert!(should_bulk_refresh(false, false, true, true));
+
+    // Full Mode auto-quarantine waits for AUTO_QUARANTINE_CLEAN_FRAMES zero-fault
+    // frames with healthy OS commit before enabling CPU writeback.
+    assert!(!allow_raw_memory_writeback(true, 0, false, true));
+    assert!(!allow_raw_memory_writeback(
+        true,
+        AUTO_QUARANTINE_CLEAN_FRAMES - 1,
+        false,
+        true
+    ));
+    assert!(allow_raw_memory_writeback(
+        true,
+        AUTO_QUARANTINE_CLEAN_FRAMES,
+        false,
+        true
+    ));
+    assert!(!allow_raw_memory_writeback(
+        true,
+        AUTO_QUARANTINE_CLEAN_FRAMES,
+        true,
+        true
+    ));
+    assert!(allow_raw_memory_writeback(true, 0, true, false));
 }

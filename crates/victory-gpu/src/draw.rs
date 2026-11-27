@@ -1072,6 +1072,7 @@ impl State {
         compute: bool,
         user_data: &[victory_shader::emit::UserData],
         writes: bool,
+        is_builder: bool,
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
@@ -1095,7 +1096,7 @@ impl State {
                 addresses.push(address);
             }
         }
-        crate::memory::ready(list, heap, &addresses, &constants, writes)
+        crate::memory::ready(list, heap, &addresses, &constants, writes, is_builder)
     }
 
     /// The bound heap holding `handle`.
@@ -1263,7 +1264,9 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
-        let quarantined = crate::pipeline::builder_quarantined(self.pipeline as This);
+        let is_builder = crate::pipeline::is_builder(self.pipeline as This);
+        let quarantined = is_builder
+            && (crate::pipeline::quarantine_active() || crate::memory::auto_quarantined());
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores && !quarantined);
@@ -1274,7 +1277,8 @@ impl State {
                 return false;
             }
             // What the shader stores through root views is copied back into
-            // title memory afterwards (suppressed while quarantined).
+            // title memory afterwards (suppressed while quarantined or while
+            // fault-aware auto-quarantine is converging on missing BVH pages).
             let writes = (t.stores || !write_skip()) && !quarantined;
             // What the shader stores through raw 40-bit addresses (`SLOT_MEMORY`):
             // read-only traversal shaders (`image_bvh*` storing only to normal
@@ -1287,9 +1291,13 @@ impl State {
                 && !crate::pipeline::quarantine_active();
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                let Some(ready) =
-                    self.memory_ready(list, compute, &t.host.user_data, memory_writes)
-                else {
+                let Some(ready) = self.memory_ready(
+                    list,
+                    compute,
+                    &t.host.user_data,
+                    memory_writes,
+                    is_builder,
+                ) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
