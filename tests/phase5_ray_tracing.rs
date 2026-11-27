@@ -33,7 +33,7 @@ fn ray_tracing_root_srv_slots_are_distinct_and_non_overlapping() {
 fn raw_memory_premap_covers_full_bvh_allocation_and_bounds_large_pools() {
     const MIB: u64 = 1 << 20;
     assert_eq!(DEFAULT_PREMAP_MIB, 8);
-    assert_eq!(DEFAULT_MAX_COPIES, 640);
+    assert_eq!(DEFAULT_MAX_COPIES, 960);
     assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
 
     // Commit headroom guard preserves >= 256 MiB free OS commit without starving

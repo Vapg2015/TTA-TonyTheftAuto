@@ -58,25 +58,24 @@ use crate::shadow::Shadow;
 /// listed frame of the opening cutscene names about 50 windows.
 const COPIES: u32 = 1023;
 /// Default soft cap on numbered raw-memory copies (`VICTORY_MEMORY_MAX_COPIES`,
-/// clamped to `1..=COPIES`): bounds permanent non-evictable 4 MiB loose
-/// windows to ~2.5 GiB on 32 GB hosts instead of up to 4 GiB, giving ample
-/// headroom above the 384-copy cap hit in 7 s of prologue gameplay so NPC
-/// BLASes and probes stop reading zeros.
-pub const DEFAULT_MAX_COPIES: u32 = 640;
+/// clamped to `1..=COPIES`): Round 4 proved raising 384 -> 640 added only +88 MB
+/// of private RAM (most copies reuse already-resident `Shadow`s) and left just
+/// 10-11 unmapped pages; 960 lets `memory.rs` converge to 0 missing pages while
+/// staying below the hard 1023 directory limit.
+pub const DEFAULT_MAX_COPIES: u32 = 960;
 /// Minimum Windows system commit headroom (in MiB) kept free before `memory.rs`
-/// allocates new raw-memory copies (`VICTORY_MEMORY_COMMIT_FLOOR_MB`; `0`
-/// disables). Sized below Windows' system-managed pagefile idle cushion
-/// (~500-1000 MiB) so normal runs do not starve `memory.rs` at `copies=0`,
-/// while still acting as a hard brake before OS commit hits 0 MiB.
+/// allocates brand-new raw-memory copies (`VICTORY_MEMORY_COMMIT_FLOOR_MB`; `0`
+/// disables). Already-resident `Shadow` buffers (`shadow::existing`) bypass this
+/// check because numbering them allocates 0 bytes of new OS commit.
 pub const DEFAULT_COMMIT_FLOOR_MIB: u64 = 256;
 /// Consecutive frames with zero missing committed title pages required before
 /// fault-aware auto-quarantine graduates Full Mode (`VICTORY_BVH_BUILDER=1`)
 /// to CPU copy-back (`VICTORY_BVH_AUTO_QUARANTINE=0` disables).
 pub const AUTO_QUARANTINE_CLEAN_FRAMES: u32 = 2;
 /// Maximum new raw-memory copies allocated from GPU fault readbacks in a
-/// single frame: fast enough to converge ~89 indirect-pointer pages within 2
-/// frames while capping sudden fault spikes.
-const MAX_FAULT_COPIES_PER_FRAME: usize = 64;
+/// single frame: converges ~265 indirect-pointer pages within 2-3 frames so
+/// the BVH builder does not spend prolonged frames with missing pages.
+const MAX_FAULT_COPIES_PER_FRAME: usize = 128;
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -442,9 +441,10 @@ impl Memory {
             self.refused.insert(page);
             return false;
         }
-        // Check copy cap and Windows commit headroom BEFORE calling
-        // `shadow::find` so we never allocate an unnumbered 4 MiB loose copy
-        // when at the cap or when OS commit headroom is low.
+        // Check copy cap first, then prefer an already-allocated `Shadow`
+        // (0 bytes of new OS commit, bypassing the commit-headroom brake).
+        // Only check Windows commit headroom BEFORE calling `shadow::find`
+        // when a brand-new host buffer or 4 MiB loose window would be created.
         let limit = max_copies();
         if self.copies.len() >= limit {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -460,38 +460,46 @@ impl Memory {
             });
             return false;
         }
-        let floor = commit_floor_bytes();
-        if floor > 0
-            && (self.commit_low
-                || system_commit_left_bytes()
-                    .is_some_and(|left| !has_commit_headroom(left, floor)))
-        {
-            self.commit_low = true;
-            self.clean_frames = 0;
-            WRITEBACK_READY.store(false, std::sync::atomic::Ordering::Relaxed);
-            self.stats.rejected_commit += 1;
-            static ONCE_COMMIT: std::sync::Once = std::sync::Once::new();
-            ONCE_COMMIT.call_once(|| {
-                tracing::warn!(
-                    copies = self.copies.len(),
-                    floor_mib = floor >> 20,
-                    from_root = self.stats.from_root,
-                    from_const = self.stats.from_const,
-                    from_fault = self.stats.from_fault,
-                    rejected_non_title = self.stats.rejected_non_title,
-                    "title memory by address: pausing new raw-memory copies to preserve Windows commit headroom (VICTORY_MEMORY_COMMIT_FLOOR_MB)"
-                );
-            });
-            return false;
-        }
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
         let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
-        let Some(shadow) = crate::shadow::find(start, 1)
+        let shadow = if let Some(s) = crate::shadow::existing(start, 1)
             .filter(whole)
-            .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
-        else {
-            return false;
+            .or_else(|| crate::shadow::existing(start, PAGE).filter(whole))
+        {
+            s
+        } else {
+            let floor = commit_floor_bytes();
+            if floor > 0
+                && (self.commit_low
+                    || system_commit_left_bytes()
+                        .is_some_and(|left| !has_commit_headroom(left, floor)))
+            {
+                self.commit_low = true;
+                self.clean_frames = 0;
+                WRITEBACK_READY.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.stats.rejected_commit += 1;
+                static ONCE_COMMIT: std::sync::Once = std::sync::Once::new();
+                ONCE_COMMIT.call_once(|| {
+                    tracing::warn!(
+                        copies = self.copies.len(),
+                        floor_mib = floor >> 20,
+                        from_root = self.stats.from_root,
+                        from_const = self.stats.from_const,
+                        from_fault = self.stats.from_fault,
+                        rejected_non_title = self.stats.rejected_non_title,
+                        "title memory by address: pausing new raw-memory copies to preserve Windows commit headroom (VICTORY_MEMORY_COMMIT_FLOOR_MB)"
+                    );
+                });
+                return false;
+            }
+            let Some(s) = crate::shadow::find(start, 1)
+                .filter(whole)
+                .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
+            else {
+                return false;
+            };
+            s
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
@@ -890,13 +898,15 @@ mod tests {
     fn commit_headroom_guard_respects_floor_and_zero_disable() {
         let floor = DEFAULT_COMMIT_FLOOR_MIB * MIB;
         assert_eq!(DEFAULT_PREMAP_MIB, 8);
-        assert_eq!(DEFAULT_MAX_COPIES, 640);
+        assert_eq!(DEFAULT_MAX_COPIES, 960);
         assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
         assert!(has_commit_headroom(floor, floor));
         assert!(has_commit_headroom(552 * MIB, floor));
         assert!(!has_commit_headroom(floor - 1, floor));
         assert!(!has_commit_headroom(128 * MIB, floor));
         assert!(has_commit_headroom(0, 0));
+        // Lookup of an unmapped address must never allocate or panic.
+        assert!(crate::shadow::existing(0x7d_0000_0000, PAGE).is_none());
     }
 
     #[test]

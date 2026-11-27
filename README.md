@@ -262,26 +262,24 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   draw.rs, lib.rs}`, `victory-hle/src/modules/xmem.rs`):**
   Connected `memory.rs` to registered D3D12 buffer extents (`shadow::extent`), an O(log N)
   merged interval table (`title_memory_alloc` / `title_memory_free`), and `USER_VIEW_ADDRESS`
-  addresses. Across live Quarantine Rounds 1–3 on the RTX 4070: Round 3 ran **8 full minutes of
-  3D gameplay with 0 crashes, 0 errors, 0 GPU hangs, 0 device losses, 53/53 BVH builder
-  pipelines active (`dropped: 350 -> 4–5/frame`), `compared after submissions: 0 ranges` (via
-  `code_stores_raw_memory()` / `Translated::memory_stores`), major interior lighting improvement,
-  and 0 colored-dot face artifacts**, while maintaining `1.9–2.4 GB` free OS commit. Round 3 logs
-  revealed two remaining bottlenecks addressed in Round 4: (a) `DEFAULT_MAX_COPIES = 384` filled
-  in 7 s (leaving `100–257` BVH pages/frame zeroed and some NPC bodies unlit) -> raised to
-  **`DEFAULT_MAX_COPIES = 640`** (still guarded by `DEFAULT_COMMIT_FLOOR_MIB = 256`); (b) read-only
-  traversal lists redundantly bulk-refreshed all `384` copies ~10×/frame (`watches 20.2 -> 46.7 ms`,
-  `98.8%` unchanged, `+60–80 ms/frame` in `copies`) -> added `should_bulk_refresh()` skipping
-  bulk refreshes on read-only traversal lists while the builder is active (`VICTORY_MEMORY_REFRESH_ALL=1`
-  override); (c) added fault-aware auto-quarantine (`allow_raw_memory_writeback()`,
-  `VICTORY_BVH_AUTO_QUARANTINE=1` default) holding Full Mode CPU copy-back until 2 consecutive
-  clean zero-missing-title-page frames so incomplete builds never corrupt title CPU memory.
+  addresses. Across live RTX 4070 sessions (Round 3 Quarantine 8 min + Round 4 Full Mode 9 min):
+  **0 crashes, 0 errors, 0 GPU hangs, 0 device losses, 53/53 BVH builder pipelines active
+  (`dropped: 350 -> 4–5/frame`), major interior lighting improvement, character arms restored,
+  and 0 colored-dot face artifacts**. Round 4 verified `should_bulk_refresh()` live: even at
+  `640` copies, submit-thread `copies` fell **-44%** (`90.6–125.5 -> 49.7–69.8 ms`), `watches`
+  fell nearly **-50%** (`13.2–14.1 -> 7.1–7.9 GB`), and `usual frame` improved to `110–139 ms`.
+  Because `limit=640` stopped just **10–11 pages** shy of zero (`maxPriv` only `+88 MB` vs `384`,
+  zero extra loose windows) and Frame 1 paused at `copies=34` (`unmapped_title=764`), Round 5
+  raises **`DEFAULT_MAX_COPIES = 960`** and `MAX_FAULT_COPIES_PER_FRAME = 128`, adds zero-commit
+  `shadow::existing()` lookup bypassing `commit_floor` for already-resident copies, and frees
+  +1.0 GB dedicated VRAM for textures (`VICTORY_CARD_WINDOWS_MB=512`, `VICTORY_CARD_BUFFERS_MB=768`)
+  to target stretched character spikes (partial-map VRAM writes) and cutscene texture eviction.
 - **Added 16 Phase 5 tests (4 GPU/DXIL unit tests in `victory-shader`, 7 unit tests in
   `victory-gpu` + 5 integration tests in `tests/phase5_ray_tracing.rs`)** and documented
-  architecture, live diagnoses, and switches in
-  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 4 live RTX 4070 Full Mode
-  ray-traced lighting, NPC body illumination/textures, and submit-thread savings remain pending
-  user execution.]`
+  architecture, live benchmarks, and switches in
+  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 5 live RTX 4070 Full Mode
+  0-fault convergence, auto-quarantine release, spike elimination, and cutscene texture recovery
+  remain pending user re-run.]`
 
 ### Newest (2026-11-25, night UTC)
 

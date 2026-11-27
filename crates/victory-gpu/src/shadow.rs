@@ -4061,6 +4061,35 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// Returns an already-allocated `Shadow` covering `[address, address + len.max(1))`
+/// from `BUFFERS` or `LOOSE` without allocating a new host buffer (zero bytes
+/// of new OS commit). Used by `crate::memory` so already-resident copies can
+/// still be numbered even when `VICTORY_MEMORY_COMMIT_FLOOR_MB` pauses new
+/// loose allocations.
+pub(crate) fn existing(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    {
+        let map = buffers();
+        if let Some((_, entry)) = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+        {
+            return entry.shadow.clone();
+        }
+    }
+    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = holder(
+        loose
+            .range((address.saturating_sub(WINDOW), 0)..=(address, u64::MAX))
+            .map(|(&k, _)| k),
+        address,
+        end,
+    )?;
+    loose.get(&key).cloned()
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
