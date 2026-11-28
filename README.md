@@ -855,6 +855,22 @@ Each is described in a comment where it is read.
 - A few style lints are switched off for this fork in the workspace `Cargo.toml` until the newer code is tidied.
 - Many changes here are specific to this title and this GPU, and some are marked `shortcut:` in the code where they approximate what the console does.
 
+### Roadmap: Paridade com Fork NVIDIA (TTA-Tony-Theft-Auto-NVIDIA)
+
+Este fork (baseado em VIctory upstream + Phases 0-5) roda a **8-10 FPS** nas primeiras salas. O fork NVIDIA (baseado em **foxhound** + patches NVIDIA) roda a **26-30 FPS renderizados + 2x-6x Frame Generation** no mesmo hardware (RTX 4070 12GB).
+
+**Plano completo:** [`plans/plano-iguala-ao-nvidia-fork.md`](plans/plano-iguala-ao-nvidia-fork.md)
+
+Principais gaps a preencher:
+1. **Base foxhound + NVIDIA patches** (descriptor heap fix, texture pool, submit machinery)
+2. **F1 Menu + F3 Stats Panel** (interface do usuário completa)
+3. **Launcher `victory play` + Scripts PowerShell** (double-click ready, auto-fetchers)
+4. **DLSS Super Resolution + Frame Generation** (Streamline integration)
+5. **Light Estimate (VICTORY_AMBIENT) como default** (substitui RT completo para 30 FPS)
+6. **Mouse/Teclado completo** (bindings.ini, VICTORY_MNK)
+7. **Series S Profile** + Windows 10 D3D12 Agility SDK support
+8. **Integração Phase 0-5** (preservar ganhos de estabilidade/streaming/GPU)
+
 Everything below this line is upstream VIctory's own README, unchanged; its
 status section describes upstream, not this fork.
 

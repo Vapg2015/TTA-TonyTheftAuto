@@ -7,6 +7,13 @@
 # See docs/asset-policy.md.
 # ---------------------------------------------------------------------------
 
+# Context Files
+AGY.md
+CLAUDE.md
+contexto.md
+/plans/
+plans/documentacao/README.md
+
 # Build output
 /target/
 /tests/fixtures/*/target/

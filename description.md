@@ -232,3 +232,56 @@ Todas as intervenções neste projeto seguem obrigatoriamente:
     - Criar documentação específica de cada nova funcionalidade em `/plans/documentacao/<funcionalidade>.md`.
 4. **Controle de Versão e Asset Policy:** Executar `cargo xtask policy` antes de cada commit e realizar o commit das alterações finalizadas para o GitHub.
 5. **Transparência sobre Incertezas:** Nunca inventar comportamentos não confirmados; marcar qualquer ponto que dependa de confirmação empírica ou busca externa com `[INCERTEZA]` e perguntar ao usuário antes de decisões que dependam de sua preferência.
+
+---
+
+## 9. Plano de Paridade com Fork NVIDIA (TTA-Tony-Theft-Auto-NVIDIA)
+
+> **Documento completo:** [`plans/plano-iguala-ao-nvidia-fork.md`](plans/plano-iguala-ao-nvidia-fork.md)
+
+### 9.1. Resumo Comparativo
+
+| Aspecto | Este Fork (VIctory + Phases 0-5) | Fork NVIDIA (foxhound + patches) |
+|---------|----------------------------------|----------------------------------|
+| **Base** | VIctory upstream | foxhound (readmet3xt-lab/foxhound @ 02fc18a) |
+| **FPS Mundo (render)** | 8-10 FPS | 26-30 FPS |
+| **Frame Generation** | Não | 2x-6x (DLSS FG + FSR 3) |
+| **Ray Tracing** | Completo (52/52 BVH + 64/64 traversal) - opt-in, `[INCERTEZA]` validação ao vivo | **Desligado default** - Light Estimate (VICTORY_AMBIENT) |
+| **UI** | Apenas env vars | F1 Menu + F3 Stats Panel |
+| **Launcher** | `cargo run` manual | `victory play` + PowerShell scripts |
+| **DLSS/Streamline** | Não | Completo (SR + FG 2x-6x) |
+| **Mouse/Teclado** | Parcial (stand-in pad) | Completo (bindings.ini) |
+| **Windows 10** | Não testado | D3D12 Agility SDK auto-fetch |
+
+### 9.2. Fases do Plano de Paridade
+
+| Fase | Descrição | Prioridade | Esforço Estimado |
+|------|-----------|------------|------------------|
+| **A** | Fundação: Merge foxhound + F1 Menu + Launcher + Fetchers + MNK | Crítica | 2-3 sem |
+| **B** | Otimizações NVIDIA: Descriptor heap, Texture pool, Submit machinery, Light estimate, Frame Gen | Crítica | 2-3 sem |
+| **C** | Integração Phase 0-5: Preservar ganhos estabilidade/streaming/GPU | Alta | 1-2 sem |
+| **D** | Validação Hardware i7-12700KF + RTX 4070: ≥20 FPS render, 0 device loss | Crítica | 1-2 sem |
+| **E** | Polish: Docs, Scripts, Cleanup, CI/CD, Release | Média | 1 sem |
+
+### 9.3. Decisões Arquiteturais Chave
+
+1. **Light Estimate > Ray Tracing Completo (Default):** Fork NVIDIA atinge 30 FPS com `VICTORY_AMBIENT=0.8`; RT completo está lento e com artefatos. `VICTORY_BVH_BUILDER=0` default, RT opt-in via `VICTORY_BVH_BUILDER=1`.
+
+2. **Base foxhound + NVIDIA Patches > Victory Upstream:** foxhound roda 2x mais rápido, já tem DLSS/FG/Menu/Launcher. Merge foxhound @ 02fc18a + patches NVIDIA + preservar Phase 0-5 stability fixes.
+
+3. **Phase 5 RT como Opt-in Experimental:** 52/52 BVH + 64/64 traversal validados offline, mas `[INCERTEZA]` validação ao vivo pendente. Manter código, default OFF.
+
+4. **i7-12700KF Thread Affinity (Phase 2) Mantido:** Validado ao vivo: 0% slow-core leakage, 4 workers em 4 E-cores. Manter `VICTORY_SLOW_CORES_MIN=4`, `VICTORY_DISK_CORES=slow`, `VICTORY_DISK_WORKERS=4`.
+
+### 9.4. Métricas de Sucesso para Fase D (Validação)
+
+| Métrica | Meta Mínima | Meta Fork NVIDIA |
+|---------|-------------|------------------|
+| FPS Primeiras Salas (render) | **≥20** | 26-30 |
+| FPS Cutscene | **≥15** | - |
+| Frame Generation | **2x** (DLSS FG) | 2x-6x |
+| Device Losses | 0 | 0 |
+| VRAM Usage | <10.2 GB | <10.2 GB |
+| RAM Usage | <28 GB | <28 GB |
+| Shadow/Indirect Light | Light estimate (não preto) | Light estimate |
+| Estabilidade Sessão Longa | 20+ min | 30+ min |
