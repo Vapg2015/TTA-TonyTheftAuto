@@ -9,7 +9,8 @@ use victory_gpu::{
     DEFAULT_PREMAP_MIB, DEFAULT_RAW_WRITEBACK, MAX_COPIES_LIMIT, allocation_extent,
     allow_raw_memory_writeback, allow_tracked_mapping, code_stores_raw_memory,
     has_commit_headroom, is_tracked_title, plan_premap_cells, should_bulk_refresh,
-    title_memory_alloc, title_memory_free, title_memory_reserve, title_memory_unreserve,
+    should_scan_speculative_constants, title_memory_alloc, title_memory_free,
+    title_memory_reserve, title_memory_unreserve,
 };
 use victory_shader::emit::{
     MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_VIEW_ADDRESSES,
@@ -151,12 +152,15 @@ fn raw_memory_store_classification_excludes_read_only_ray_traversal_shaders() {
 #[test]
 fn traversal_skips_bulk_refresh_and_auto_quarantine_gates_full_mode_until_converged() {
     // While the BVH builder is active, read-only traversal lists do not bulk-refresh
-    // all 640 BVH copies; builder/writer lists and legacy override still bulk-refresh.
+    // all BVH copies and do not scan root constants speculatively; builder/writer
+    // lists and legacy override still bulk-refresh.
     assert!(!should_bulk_refresh(false, false, true, false));
     assert!(should_bulk_refresh(true, false, true, false));
     assert!(should_bulk_refresh(false, true, true, false));
     assert!(should_bulk_refresh(false, false, false, false));
     assert!(should_bulk_refresh(false, false, true, true));
+    assert!(should_scan_speculative_constants(true));
+    assert!(!should_scan_speculative_constants(false));
 
     // Default GPU-only BVH mode (`raw_writeback_opt_in = false`) keeps BVH
     // builder writes strictly on host GPU Shadow copies (0 loose-window CPU

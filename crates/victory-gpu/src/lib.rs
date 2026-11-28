@@ -100,8 +100,8 @@ pub use memory::{
     AUTO_QUARANTINE_CLEAN_FRAMES, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES,
     DEFAULT_PREMAP_MIB, DEFAULT_RAW_WRITEBACK, MAX_COPIES_LIMIT, allocation_extent,
     allow_raw_memory_writeback, allow_tracked_mapping, has_commit_headroom, is_tracked_title,
-    plan_premap_cells, should_bulk_refresh, title_memory_alloc, title_memory_free,
-    title_memory_reserve, title_memory_unreserve,
+    plan_premap_cells, should_bulk_refresh, should_scan_speculative_constants, title_memory_alloc,
+    title_memory_free, title_memory_reserve, title_memory_unreserve,
 };
 #[cfg(windows)]
 pub use pipeline::code_stores_raw_memory;

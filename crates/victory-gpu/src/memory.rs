@@ -305,6 +305,21 @@ pub fn allow_tracked_mapping(
     }
 }
 
+/// Pure policy deciding whether `memory::ready()` should scan root constants
+/// speculatively (`(lo, hi)` pairs and `c << 8`) and pre-map neighboring 4 MiB
+/// cells.
+///
+/// Only the BVH builder (`XboxBvhBuilder.dll`, `is_builder == true`) passes
+/// raw BVH structure addresses in root constants; read-only ray-traversal
+/// shaders (`image_bvh*`, `is_builder == false`) receive BVH pointers through
+/// `USER_VIEW_ADDRESS` / `SLOT_VIEW_ADDRESSES`, while their root constants hold
+/// camera/lighting parameters that otherwise match random committed CPU heaps
+/// and burn ~350–400 permanent 4 MiB loose windows (~1.5 GB RAM + copy-cap
+/// exhaustion within 54 s).
+pub fn should_scan_speculative_constants(is_builder: bool) -> bool {
+    is_builder
+}
+
 fn refresh_all_override() -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ALL.get_or_init(|| {
@@ -817,14 +832,17 @@ impl Memory {
 
     /// Authoritative dispatch address (`Root::View` or `USER_VIEW_ADDRESS`):
     /// a registered D3D12 title buffer maps its whole `Shadow` in one copy;
-    /// loose title memory pre-maps its bounded extent (`plan_premap_cells`).
-    fn name(&mut self, address: u64) {
+    /// loose title memory pre-maps its bounded extent (`plan_premap_cells`)
+    /// only when `premap_neighbors` is `true` (BVH builder dispatches), while
+    /// ray-traversal dispatches map only the single containing cell so CBVs do
+    /// not pin speculative neighboring 4 MiB windows.
+    fn name(&mut self, address: u64, premap_neighbors: bool) {
         if crate::shadow::extent(address).is_some() {
             let _ = self.map(address, TrackedScope::AnyCommitted, MapSource::Root);
             return;
         }
         let _ = self.map(address, TrackedScope::AnyCommitted, MapSource::Root);
-        if self.copies.len() >= max_copies() || self.commit_low {
+        if !premap_neighbors || self.copies.len() >= max_copies() || self.commit_low {
             return;
         }
         let addr_cell = address & !(CELL - 1);
@@ -889,32 +907,36 @@ pub(crate) fn ready(
             crate::pipeline::builder_active(),
             refresh_all_override(),
         );
+    let scan_constants = should_scan_speculative_constants(is_builder);
     let mut touched = Vec::new();
     for &address in addresses {
-        m.name(address);
+        m.name(address, scan_constants);
         if !bulk_refresh && let Some(n) = m.copy_of(address) {
             touched.push(n);
         }
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
-    // in one in 256-byte units. A constant that only looks like one names
-    // memory nothing reads; one outside registered allocations is refused.
-    for (i, &c) in constants.iter().enumerate() {
-        if let Some(&high) = constants.get(i + 1)
-            && (1..=0xFF).contains(&high)
-            && c >= 0x1_0000
-        {
-            let addr = u64::from(c) | u64::from(high) << 32;
-            m.name_speculative(addr);
-            if !bulk_refresh && let Some(n) = m.copy_of(addr) {
-                touched.push(n);
+    // in one in 256-byte units. Only the BVH builder passes raw structure
+    // addresses in root constants; skipping traversal root constants prevents
+    // camera/lighting floats from pinning hundreds of permanent 4 MiB windows.
+    if scan_constants {
+        for (i, &c) in constants.iter().enumerate() {
+            if let Some(&high) = constants.get(i + 1)
+                && (1..=0xFF).contains(&high)
+                && c >= 0x1_0000
+            {
+                let addr = u64::from(c) | u64::from(high) << 32;
+                m.name_speculative(addr);
+                if !bulk_refresh && let Some(n) = m.copy_of(addr) {
+                    touched.push(n);
+                }
             }
-        }
-        if c >= 0x0100_0000 {
-            let addr = u64::from(c) << 8;
-            m.name_speculative(addr);
-            if !bulk_refresh && let Some(n) = m.copy_of(addr) {
-                touched.push(n);
+            if c >= 0x0100_0000 {
+                let addr = u64::from(c) << 8;
+                m.name_speculative(addr);
+                if !bulk_refresh && let Some(n) = m.copy_of(addr) {
+                    touched.push(n);
+                }
             }
         }
     }
@@ -1167,5 +1189,10 @@ mod tests {
         assert!(allow_tracked_mapping(true, true, true));
         assert!(allow_tracked_mapping(false, false, true));
         assert!(!allow_tracked_mapping(false, false, false));
+
+        // Only BVH builder dispatches scan root constants speculatively and
+        // pre-map neighboring 4 MiB loose cells.
+        assert!(should_scan_speculative_constants(true));
+        assert!(!should_scan_speculative_constants(false));
     }
 }

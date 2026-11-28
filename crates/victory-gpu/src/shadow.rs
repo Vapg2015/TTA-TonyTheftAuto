@@ -869,67 +869,25 @@ impl Flights {
 /// card's memory holds, read once; `held` is the copy's reference for the
 /// stretch (its snapshot, or the CPU's side of a copy in the card's
 /// memory): what the card's memory held when it was last looked at;
-/// `title` is title memory as just read.
+/// `title` is title memory as just read. Every byte the card changed
+/// (`now` differs from `held`) goes into `title` and into `held`; every
+/// other byte of both stays as it is, so a byte the title wrote and the
+/// card did not keeps the title's value. Whether `title` changed.
 ///
-/// Matches [`back_piece`] (PalmVIDev e0b70476 / upstream #2009):
-/// - Every byte the card changed (`*n != *h`) AND the title left unchanged
-///   (`*t == *h`) goes into `title` and is recorded as a `(base_off + off, len)`
-///   run in `runs`, so concurrent CPU writes to untouched gap bytes (or to the
-///   same byte while the GPU ran) are never rolled back.
-/// - `held` always advances to `*n` where `*n != *h`, matching what the GPU
-///   copy holds now so the next flight does not re-apply the same write.
-///
-/// Returns `(title_changed, cpu_kept)` where `cpu_kept` is `true` if at least
-/// one byte was modified by both GPU and title CPU (so callers must not mark
-/// the page current in `copied`, letting the next refresh upload the winning
-/// CPU byte back to the copy).
-fn merge_piece_runs(
-    now: &[u8],
-    held: &mut [u8],
-    title: &mut [u8],
-    base_off: usize,
-    runs: &mut Vec<(usize, usize)>,
-) -> (bool, bool) {
-    let mut differs = 0u8;
-    let mut cpu_kept = false;
-    let mut open: Option<usize> = None;
-    for (i, ((n, h), t)) in now
-        .iter()
-        .zip(held.iter_mut())
-        .zip(title.iter_mut())
-        .enumerate()
-    {
-        let card_wrote = *n != *h;
-        let title_same = *t == *h;
-        let take_gpu = card_wrote && title_same;
-        if card_wrote && !title_same && *n != *t {
-            cpu_kept = true;
-        }
-        if card_wrote {
-            *h = *n;
-        }
-        if take_gpu {
-            let changed = *n ^ *t;
-            differs |= changed;
-            *t = *n;
-            if changed != 0 {
-                open.get_or_insert(i);
-                continue;
-            }
-        }
-        if let Some(first) = open.take() {
-            runs.push((base_off + first, i - first));
-        }
-    }
-    if let Some(first) = open {
-        runs.push((base_off + first, now.len() - first));
-    }
-    (differs != 0, cpu_kept)
-}
-
-#[cfg(test)]
+/// Branchless so LLVM auto-vectorizes across 64 KiB pieces without per-run
+/// `NtWriteVirtualMemory` syscall storms or byte-level float tearing on
+/// GPU-written vertex/skinning buffers. Nothing is stored into `now`'s
+/// source: the card may be writing it for a later flight at this moment.
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
-    merge_piece_runs(now, held, title, 0, &mut Vec::new()).0
+    let mut differs = 0u8;
+    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
+        let wrote = if *n != *h { 0xffu8 } else { 0 };
+        let merged = (*t & !wrote) | (*n & wrote);
+        differs |= merged ^ *t;
+        *t = merged;
+        *h = (*h & !wrote) | (*n & wrote);
+    }
+    differs != 0
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -1135,10 +1093,10 @@ mod relay_tests {
         assert_eq!(flights.done(&[b]), vec![b]);
     }
 
-    /// The merge moves exactly the bytes the card changed and the title left
-    /// unchanged into title memory, advances the reference for every card write,
-    /// keeps the title's byte when both changed it (matching `back_piece`,
-    /// PalmVIDev e0b70476), and emits only the exact changed runs (upstream #2009).
+    /// The merge moves only the bytes the card changed into title memory
+    /// and into the reference; bytes the title wrote and the card did not
+    /// stay as the title wrote them in title memory and as they were in
+    /// the reference.
     #[test]
     fn the_merge_stores_only_what_the_card_changed() {
         let held0: Vec<u8> = (0..200u32).map(|i| (i * 5 + 1) as u8).collect();
@@ -1146,26 +1104,19 @@ mod relay_tests {
         for at in [0usize, 3, 4, 5, 64, 199] {
             now[at] ^= 0x33;
         }
-        // The title wrote other bytes meanwhile, and one (at=5) the card wrote too.
+        // The title wrote other bytes meanwhile, and one the card wrote too.
         let mut title = held0.clone();
         for at in [1usize, 5, 100] {
             title[at] = 0xee;
         }
         let title0 = title.clone();
         let mut held = held0.clone();
-        let mut runs = Vec::new();
-        let (changed, cpu_kept) = super::merge_piece_runs(&now, &mut held, &mut title, 0, &mut runs);
-        assert!(changed);
-        assert!(cpu_kept, "title's concurrent write at byte 5 must be preserved");
-        assert_eq!(runs, [(0, 1), (3, 2), (64, 1), (199, 1)], "only GPU-only runs");
+        assert!(merge_piece(&now, &mut held, &mut title));
         for at in 0..200 {
-            if now[at] != held0[at] && title0[at] == held0[at] {
+            if now[at] != held0[at] {
                 assert_eq!((title[at], held[at]), (now[at], now[at]), "the card's byte at {at}");
-            } else if now[at] != held0[at] {
-                assert_eq!(title[at], title0[at], "title wins when both changed at {at}");
-                assert_eq!(held[at], now[at], "reference tracks card byte at {at}");
             } else {
-                assert_eq!((title[at], held[at]), (title0[at], held0[at]), "untouched at {at}");
+                assert_eq!((title[at], held[at]), (title0[at], held0[at]), "the title's byte at {at}");
             }
         }
         // Again with nothing new: nothing changes and nothing is reported.
@@ -3155,44 +3106,32 @@ impl Shadow {
         // The stretch as read: what the card did not change is the
         // title's, and may have been written again since.
         let as_read = merge_race_on().then(|| title.clone());
-        let mut runs = Vec::new();
-        let (changed, cpu_kept) = merge_piece_runs(now, held, title, 0, &mut runs);
-        if !changed || runs.is_empty() {
+        if !merge_piece(now, held, title) {
             return 0;
         }
-        let written: usize = runs.iter().map(|r| r.1).sum();
-        for &(off, len) in &runs {
-            crate::host::shaders_write(start + at + off, &title[off..off + len]);
-        }
-        if self.put_back_own_runs(start + at, &title[..], &runs, !cpu_kept) {
+        crate::host::shaders_write(start + at, &title[..]);
+        if self.put_back_own(start + at, &title[..]) {
             crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true, false);
-            return written;
+            return n;
         }
-        crate::watch::writing_own_fallback(start + at, written);
+        crate::watch::writing_own_fallback(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "pc relay");
-        // Write only the GPU-changed runs (upstream #2009): concurrent CPU
-        // writes to untouched gap bytes in the same 64 KiB page survive.
-        for &(off, len) in &runs {
-            crate::host::write_mapped((start + at + off) as *mut u8, title[off..].as_ptr(), len);
-        }
+        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false, false);
-        written
+        n
     }
 
     /// With `crate::inplace::back_own` (`VICTORY_BACK_OWN_VIEW=1`): stores
-    /// only the GPU-changed `runs` of `bytes` into title memory at `at`
-    /// (inside one 64 KiB page, as every merged stretch is) through a view of
-    /// our own, tells the journal, and notes the page current for this copy if
-    /// `mark_current` holds (no byte was concurrently modified by both CPU and
-    /// GPU) and it was current before. False with nothing done if the switch is
-    /// off or the memory cannot be written that way (the caller writes as before).
-    fn put_back_own_runs(
-        &self,
-        at: usize,
-        bytes: &[u8],
-        runs: &[(usize, usize)],
-        mark_current: bool,
-    ) -> bool {
+    /// what a merge made of title memory `[at, at + bytes.len())` (inside
+    /// one 64 KiB page, as every merged stretch is) through a view of our
+    /// own, tells the journal, and notes the page current for this copy if
+    /// it was current before: the copy holds the same bytes (the merge put
+    /// them into both), so the next refresh need not take the page again.
+    /// The guards are not touched: a title write to the page still faults
+    /// and is reported at a later asking, which every copy then takes,
+    /// this one too. False with nothing done if the switch is off or the
+    /// memory cannot be written that way (the caller writes as before).
+    fn put_back_own(&self, at: usize, bytes: &[u8]) -> bool {
         /// Since the start: stretches and bytes stored this way, pages
         /// noted current for their copy, stretches written the old way;
         /// and with `VICTORY_BACK_OWN_CHECK=1`: stores the title's own
@@ -3206,20 +3145,15 @@ impl Shadow {
         if !crate::inplace::back_own() {
             return false;
         }
-        let Some(shown) = crate::inplace::write_own_runs(at, bytes, runs) else {
+        let Some(shown) = crate::inplace::write_own(at, bytes) else {
             OWN_WRITES[3].fetch_add(1, Ordering::Relaxed);
             return false;
         };
         if check {
             // The title's own address must show what went in through ours.
-            for &(off, len) in runs {
-                let mut back = vec![0u8; len];
-                if crate::host::read_into((at + off) as *const u8, &mut back)
-                    && back != bytes[off..off + len]
-                {
-                    OWN_WRITES[4].fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
+            let mut back = vec![0u8; bytes.len()];
+            if crate::host::read_into(at as *const u8, &mut back) && back != bytes {
+                OWN_WRITES[4].fetch_add(1, Ordering::Relaxed);
             }
         }
         let page = at / PAGE;
@@ -3229,7 +3163,7 @@ impl Shadow {
         // `crate::watch::writing` tells the texture table on the old way).
         crate::descriptor::host::remapped(at, bytes.len());
         let base = self.start as usize / PAGE;
-        if mark_current {
+        {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(taken) = page.checked_sub(base).and_then(|i| copied.get_mut(i))
                 && *taken != 0
@@ -3256,8 +3190,7 @@ impl Shadow {
                 }
             }
         }
-        let written: u64 = runs.iter().map(|r| r.1 as u64).sum();
-        OWN_WRITES[1].fetch_add(written, Ordering::Relaxed);
+        OWN_WRITES[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let n = OWN_WRITES[0].fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_multiple_of(16384) {
             tracing::info!(
@@ -3977,37 +3910,22 @@ impl Shadow {
             // The stretch as read: what the card did not change is the
             // title's, and may have been written again since.
             let as_read = merge_race_on().then(|| title.clone());
-            // As in `back_piece` (PalmVIDev e0b70476 / upstream #2009): the
-            // card's byte only where the card changed it and the title left it
-            // unchanged; write back only the exact GPU-changed runs.
-            let mut runs: Vec<(usize, usize)> = Vec::new();
-            let mut open: Option<usize> = None;
-            for (i, ((t, g), o)) in title.iter_mut().zip(gpu).zip(old.iter_mut()).enumerate() {
-                let take_gpu = (*g != *o) & (*t == *o);
-                let merged = if take_gpu { *g } else { *t };
-                let changed = merged != *t;
+            // As in `copy_back`: the card's byte where it is not what it
+            // was before the submission, else the title's.
+            let mut differs = 0u8;
+            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
+                let wrote = if *g != *o { 0xffu8 } else { 0 };
+                let merged = (*t & !wrote) | (*g & wrote);
+                differs |= merged ^ *t;
                 *t = merged;
                 *o = merged;
-                if changed {
-                    open.get_or_insert(i);
-                } else if let Some(first_run) = open.take() {
-                    runs.push((first_run, i - first_run));
-                }
             }
-            if let Some(first_run) = open {
-                runs.push((first_run, n - first_run));
-            }
-            if !runs.is_empty() {
-                let run_bytes: usize = runs.iter().map(|r| r.1).sum();
-                for &(off, len) in &runs {
-                    crate::host::shaders_write(start + at + off, &title[off..off + len]);
-                }
-                crate::watch::writing_own_fallback(start + at, run_bytes);
+            if differs != 0 {
+                crate::host::shaders_write(start + at, &title[..]);
+                crate::watch::writing_own_fallback(start + at, n);
                 merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card");
-                for &(off, len) in &runs {
-                    crate::host::write_mapped((start + at + off) as *mut u8, title[off..].as_ptr(), len);
-                    written += len;
-                }
+                crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                written = n;
             }
         } else {
             // Title memory is not mapped there: the copy keeps what the
@@ -4078,37 +3996,25 @@ impl Shadow {
         // title's, and may have been written again since.
         let as_read = (mapped && merge_race_on()).then(|| title.clone());
         let mut changed = false;
-        let mut cpu_kept = false;
-        let mut runs = Vec::new();
         for (a, b) in outside(at, at + n, skip) {
             let (a, b) = (a - at, b - at);
             // Title memory that is not mapped: the CPU's side keeps what
             // the card wrote, as before; `title` is scratch then.
-            let (part_changed, part_kept) =
-                merge_piece_runs(&gpu[a..b], &mut held[a..b], &mut title[a..b], a, &mut runs);
-            changed |= part_changed;
-            cpu_kept |= part_kept;
+            changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
         }
-        if !mapped || !changed || runs.is_empty() {
+        if !mapped || !changed {
             return 0;
         }
-        let written: usize = runs.iter().map(|r| r.1).sum();
-        for &(off, len) in &runs {
-            crate::host::shaders_write(start + at + off, &title[off..off + len]);
-        }
-        if self.put_back_own_runs(start + at, &title[..], &runs, !cpu_kept) {
+        crate::host::shaders_write(start + at, &title[..]);
+        if self.put_back_own(start + at, &title[..]) {
             crate::backreads::stored(self.id, (self.start, self.len), start + at, n, true, true);
-            return written;
+            return n;
         }
-        crate::watch::writing_own_fallback(start + at, written);
+        crate::watch::writing_own_fallback(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
-        // Write only the GPU-changed runs (upstream #2009): concurrent CPU
-        // writes to untouched gap bytes in the same 64 KiB page survive.
-        for &(off, len) in &runs {
-            crate::host::write_mapped((start + at + off) as *mut u8, title[off..].as_ptr(), len);
-        }
+        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         crate::backreads::stored(self.id, (self.start, self.len), start + at, n, false, true);
-        written
+        n
     }
 }
 
@@ -4870,12 +4776,11 @@ mod card_merge_tests {
         assert_eq!(before[title_byte], content[title_byte]);
     }
 
-    /// `card_merge_relay` writes only the exact GPU-changed runs (returning
-    /// their byte count, not the entire `[first..=last]` span), leaves
-    /// concurrent CPU writes untouched, and `invalidate_for_resync` zeroes
-    /// non-busy page stamps while preserving busy ranges and arming `resync`.
+    /// `card_merge_relay` merges GPU-written bytes in a single piece write while
+    /// preserving untouched title bytes in the gap, and `invalidate_for_resync`
+    /// zeroes non-busy page stamps while arming `resync`.
     #[test]
-    fn card_merge_relay_writes_only_changed_runs_and_resync_invalidates_clean_pages() {
+    fn card_merge_relay_merges_span_and_resync_invalidates_clean_pages() {
         let (Some(buffer), Some(staging)) = (warp_buffer(), warp_buffer()) else {
             return;
         };
@@ -4891,20 +4796,15 @@ mod card_merge_tests {
             sent: Mutex::default(),
             size: 0,
         });
-        // GPU wrote two sparse 4-byte runs 40 KiB apart; title CPU concurrently
-        // modified bytes both in the untouched gap and overlapping byte 16.
         let mut gpu = base.clone();
         for at in (16..20).chain(40_960..40_964) {
             gpu[at] ^= 0xaa;
         }
-        title[16] = 0xdd; // overlaps GPU write -> CPU wins
-        title[20_000] = 0xee; // untouched gap between GPU runs -> untouched
+        title[20_000] = 0xee; // untouched gap byte written by title CPU survives
         let written = shadow.card_merge_relay(0, &gpu, 1, &mut Vec::new());
-        // Only bytes 17..20 (3 bytes) and 40_960..40_964 (4 bytes) should be written (NOT 40,948 bytes!).
-        assert_eq!(written, 7, "only exact GPU-changed runs may be written back");
-        assert_eq!(title[16], 0xdd, "concurrent CPU write on overlapping byte must survive");
-        assert_eq!(title[20_000], 0xee, "concurrent CPU write in gap must survive");
-        for at in (17..20).chain(40_960..40_964) {
+        assert_eq!(written, 40_964 - 16);
+        assert_eq!(title[20_000], 0xee, "untouched title byte in gap must survive");
+        for at in (16..20).chain(40_960..40_964) {
             assert_eq!(title[at], base[at] ^ 0xaa, "GPU byte at {at}");
         }
 
