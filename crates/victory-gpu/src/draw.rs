@@ -66,6 +66,11 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a quarantined BVH builder's tables are walked (`State::tables`):
+    /// `true` when `STORES` was suppressed solely by quarantine/GPU-only mode,
+    /// so card-backed UAV buffers still record themselves for post-builder
+    /// `card.before` hash resynchronisation (`HostList::note_quarantined_card_write`).
+    static QUARANTINED_STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -1064,7 +1069,7 @@ impl State {
 
     /// For a shader that reads title memory by address
     /// ([`crate::memory`]): its directory, fault notes and view slots,
-    /// with the pages of the root views, root constants, and table-bound
+    /// with the pages of the builder's root views/constants and table-bound
     /// `USER_VIEW_ADDRESS` descriptors the list has set made ready.
     fn memory_ready(
         &self,
@@ -1072,6 +1077,7 @@ impl State {
         compute: bool,
         user_data: &[victory_shader::emit::UserData],
         writes: bool,
+        raw_stores: bool,
         is_builder: bool,
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
@@ -1080,11 +1086,17 @@ impl State {
         }?;
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
         let roots = self.roots_ref(compute);
-        for root in roots {
-            match root {
-                Root::View(address) => addresses.push(*address),
-                Root::Constants(values) => constants.extend_from_slice(values),
-                _ => {}
+        let premap_roots = crate::memory::should_premap_root_views(is_builder);
+        let scan_constants = crate::memory::should_scan_speculative_constants(is_builder);
+        if premap_roots || scan_constants {
+            for root in roots {
+                match root {
+                    Root::View(address) if premap_roots => addresses.push(*address),
+                    Root::Constants(values) if scan_constants => {
+                        constants.extend_from_slice(values)
+                    }
+                    _ => {}
+                }
             }
         }
         for u in user_data {
@@ -1096,7 +1108,47 @@ impl State {
                 addresses.push(address);
             }
         }
-        crate::memory::ready(list, heap, &addresses, &constants, writes, is_builder)
+        crate::memory::ready(
+            list,
+            heap,
+            &addresses,
+            &constants,
+            writes,
+            raw_stores,
+            is_builder,
+        )
+    }
+
+    /// Classifies the currently bound pipeline for single-`HostList` quarantine
+    /// isolation (`crate::list::maybe_cut_for_quarantine`): returns
+    /// `(incoming_quarantined_writes, incoming_normal_stores)`.
+    pub(crate) fn quarantine_cut_flags(&self, compute: bool) -> (bool, bool) {
+        if !compute {
+            return (false, self.may_store());
+        }
+        let is_builder = crate::pipeline::is_builder(self.pipeline as This);
+        if is_builder {
+            if !crate::pipeline::builder_runs() {
+                return (false, false);
+            }
+            let quarantined =
+                crate::pipeline::quarantine_active() || crate::memory::auto_quarantined();
+            return (quarantined, !quarantined && self.may_store());
+        }
+        if crate::pipeline::walk_held(self.pipeline as This) {
+            return (false, false);
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return (false, false);
+        };
+        let stores = p.stages.iter().any(|s| s.translated().stores);
+        let quarantined_raw = p.stages.iter().any(|s| {
+            let t = s.translated();
+            t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                && t.memory_stores
+                && (crate::pipeline::quarantine_active() || crate::memory::auto_quarantined())
+        });
+        (quarantined_raw, stores)
     }
 
     /// The bound heap holding `handle`.
@@ -1270,8 +1322,10 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores && !quarantined);
+            QUARANTINED_STORES.set(t.stores && quarantined);
             let made = self.tables(list, &t.used, &t.host.root_indexed_views, compute);
             STORES.set(true);
+            QUARANTINED_STORES.set(false);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
@@ -1286,6 +1340,7 @@ impl State {
             // `VICTORY_BVH_QUARANTINE=1` keeps all raw-memory copies isolated on
             // the host so quarantined builder writes cannot leak back into CPU
             // title memory via subsequent dispatches.
+            let raw_stores = is_builder || t.memory_stores;
             let memory_writes = (t.memory_stores || !write_skip())
                 && !quarantined
                 && !crate::pipeline::quarantine_active();
@@ -1296,6 +1351,7 @@ impl State {
                     compute,
                     &t.host.user_data,
                     memory_writes,
+                    raw_stores,
                     is_builder,
                 ) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
@@ -1450,7 +1506,7 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute, writes, quarantined && t.stores) {
                     return false;
                 }
             }
@@ -1479,6 +1535,7 @@ impl State {
         param: u32,
         compute: bool,
         writes: bool,
+        quarantined_write: bool,
     ) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1503,6 +1560,8 @@ impl State {
             s.refresh(list, a, len);
             if writes {
                 s.gpu_writes(list, a, len);
+            } else if quarantined_write && s.carded() {
+                list.note_quarantined_card_write(s);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -3786,9 +3845,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
-            if STORES.get() || !write_skip() {
+            if STORES.get() || (!write_skip() && !QUARANTINED_STORES.get()) {
                 shadow.gpu_writes(list, address, len);
             } else {
+                if QUARANTINED_STORES.get() && shadow.carded() {
+                    list.note_quarantined_card_write(&shadow);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);

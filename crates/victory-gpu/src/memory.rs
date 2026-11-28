@@ -37,14 +37,18 @@
 //! is the extent of the title's allocation around an address, which the
 //! memory module of the layer knows and this one does not ask yet.
 //!
-//! shortcut: a copy that is numbered is kept for the rest of the run, and
-//! there are at most [`MAX_COPIES_LIMIT`] of them. Every dispatch of a writing
-//! or builder shader brings all numbered copies up to date; by default
+//! shortcut: copies whose backing title memory has been completely unmapped
+//! (such as streamed-out cutscene pools) are reclaimed and their copy slots
+//! recycled once every in-flight GPU submission that could reference the old
+//! descriptor has completed (`CopySlotPool` + `crate::host::can_bury`). There
+//! are at most [`MAX_COPIES_LIMIT`] active copies at once. Every dispatch of a
+//! writing or builder shader brings all numbered copies up to date; by default
 //! (`VICTORY_BVH_RAW_WRITEBACK=0`), BVH builder writes remain GPU-only on the
 //! host copies so ray-traversal shaders read them directly without CPU diffing
 //! or relay copy-back across loose 4 MiB windows.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -59,11 +63,13 @@ use crate::shadow::Shadow;
 /// lets open-world streaming absorb new BVH/geometry cells without hitting a
 /// hard cap.
 pub const MAX_COPIES_LIMIT: u32 = 2047;
-/// Default soft cap on numbered raw-memory copies (`VICTORY_MEMORY_MAX_COPIES`,
-/// clamped to `1..=MAX_COPIES_LIMIT`): Round 6 hit the 960 cap on open-world
-/// movement (`unmapped_title=173`); 1536 leaves generous streaming headroom
-/// while [`DEFAULT_COMMIT_FLOOR_MIB`] still bounds OS commit usage.
-pub const DEFAULT_MAX_COPIES: u32 = 1536;
+/// Default soft cap on active numbered raw-memory copies
+/// (`VICTORY_MEMORY_MAX_COPIES`, clamped to `1..=MAX_COPIES_LIMIT`):
+/// 896 active copies caps worst-case loose 4 MiB window pinning to ~3.5 GiB
+/// (preventing 99% RAM + swap saturation on 32 GiB hosts), while unmapped
+/// loose-window reclamation (`CopySlotPool`) recycles streamed-out cutscene
+/// slots so gameplay streaming retains ample headroom.
+pub const DEFAULT_MAX_COPIES: u32 = 896;
 /// Minimum Windows system commit headroom (in MiB) kept free before `memory.rs`
 /// allocates brand-new raw-memory copies (`VICTORY_MEMORY_COMMIT_FLOOR_MB`; `0`
 /// disables). Already-resident `Shadow` buffers (`shadow::existing`) bypass this
@@ -168,10 +174,18 @@ pub fn title_memory_alloc(start: u64, len: u64) {
     interval_insert(&ALLOCATIONS, start, len);
 }
 
+/// Set whenever title memory is freed/unmapped so `memory.rs` prompts an
+/// unmapped loose-window reclamation pass on the next frame without acquiring
+/// `MEMORY`'s lock inside HLE memory hooks.
+static UNMAPPED_HINT: AtomicBool = AtomicBool::new(false);
+
 /// Removes unmapped or freed title memory `[start, start + len)` from the
 /// raw-address allocation table, splitting any containing interval cleanly.
 pub fn title_memory_free(start: u64, len: u64) {
     interval_remove(&ALLOCATIONS, start, len);
+    if len > 0 {
+        UNMAPPED_HINT.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Records a reserved title address range `[start, start + len)` from
@@ -320,6 +334,132 @@ pub fn should_scan_speculative_constants(is_builder: bool) -> bool {
     is_builder
 }
 
+/// Pure policy deciding whether `draw.rs::memory_ready()` should pre-map
+/// `Root::View` CBV/SRV/UAV addresses into `memory.rs`.
+///
+/// The BVH builder (`is_builder == true`) passes raw BVH structure addresses
+/// via `Root::View`; read-only ray-traversal shaders (`image_bvh*`,
+/// `is_builder == false`) receive BVH addresses through `USER_VIEW_ADDRESS`
+/// and `SLOT_VIEW_ADDRESSES`, whereas their `Root::View` bindings are normal
+/// camera/lighting CBVs that otherwise pin hundreds of unrelated 4 MiB loose
+/// windows (~2 GiB RAM) into `memory.rs`.
+pub fn should_premap_root_views(is_builder: bool) -> bool {
+    is_builder
+}
+
+/// GPU-watermark-gated slot pool for `memory.rs` raw-memory copy indices
+/// (`0..MAX_COPIES_LIMIT`).
+///
+/// Reclaimed slots wait in `retired` until every direct-queue submission and
+/// copy-queue job active when their directory entries were zeroed has finished
+/// (`crate::host::can_bury`), guaranteeing no in-flight shader can ever observe
+/// a newly bound buffer in a recycled descriptor slot.
+#[derive(Debug, Default)]
+pub struct CopySlotPool {
+    len: usize,
+    active: usize,
+    slot_gen: Vec<u64>,
+    revision: u64,
+    free: Vec<usize>,
+    retired: Vec<(usize, (u64, u64, u64))>,
+}
+
+impl CopySlotPool {
+    /// Creates an empty slot pool.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of currently occupied copy slots.
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    /// High-water backing length (`slots.len()`).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no slots have ever been allocated.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Monotonic revision incremented on every slot population or retirement.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Generation counter for `slot` (0 if out of range).
+    pub fn slot_gen(&self, slot: usize) -> u64 {
+        self.slot_gen.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Number of retired slots still waiting for GPU watermarks to pass.
+    pub fn pending_retired(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// Moves every retired slot whose GPU watermarks `mark` have completed
+    /// under `done` into the reusable free list. Returns how many slots became
+    /// reusable.
+    pub fn drain_buried(&mut self, done: (u64, u64, u64)) -> usize {
+        if self.retired.is_empty() {
+            return 0;
+        }
+        let before = self.free.len();
+        let mut keep = Vec::with_capacity(self.retired.len());
+        for (slot, mark) in self.retired.drain(..) {
+            if crate::host::can_bury(mark, done) {
+                self.free.push(slot);
+            } else {
+                keep.push((slot, mark));
+            }
+        }
+        self.retired = keep;
+        self.free.len() - before
+    }
+
+    /// Allocates a copy slot while keeping `active <= limit` and backing slot
+    /// indices strictly below [`MAX_COPIES_LIMIT`], preferring a recycled free
+    /// slot over growing the high-water table. Returns `None` if
+    /// `active >= limit` or all `MAX_COPIES_LIMIT` slots are occupied/retired
+    /// in flight.
+    pub fn allocate(&mut self, limit: usize) -> Option<usize> {
+        let cap = limit.min(MAX_COPIES_LIMIT as usize);
+        if self.active >= cap {
+            return None;
+        }
+        if let Some(slot) = self.free.pop() {
+            self.active += 1;
+            self.slot_gen[slot] = self.slot_gen[slot].wrapping_add(1);
+            self.revision = self.revision.wrapping_add(1);
+            return Some(slot);
+        }
+        if self.len < MAX_COPIES_LIMIT as usize {
+            let slot = self.len;
+            self.len += 1;
+            self.active += 1;
+            self.slot_gen.push(1);
+            self.revision = self.revision.wrapping_add(1);
+            return Some(slot);
+        }
+        None
+    }
+
+    /// Marks `slot` empty and queues it behind GPU watermarks `mark` before it
+    /// may be reused by [`Self::allocate`].
+    pub fn retire(&mut self, slot: usize, mark: (u64, u64, u64)) {
+        if slot >= self.len {
+            return;
+        }
+        self.active = self.active.saturating_sub(1);
+        self.slot_gen[slot] = self.slot_gen[slot].wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
+        self.retired.push((slot, mark));
+    }
+}
+
 fn refresh_all_override() -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ALL.get_or_init(|| {
@@ -461,19 +601,31 @@ struct MapStats {
     rejected_non_title: u64,
     first_rejected_non_title: Option<u64>,
     rejected_commit: u64,
+    reclaimed: u64,
+    reused: u64,
+}
+
+struct HeapSlots {
+    base: u32,
+    revision: u64,
+    synced_gen: Vec<u64>,
 }
 
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
     faults: (ID3D12Resource, *mut u32, u64),
-    /// Copy `n` is `copies[n - 1]`.
-    copies: Vec<Arc<Shadow>>,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    /// Copy `n` is `copies[n - 1]` (`None` once reclaimed and retired).
+    copies: Vec<Option<Arc<Shadow>>>,
+    /// GPU-watermark-gated slot occupancy and recycling pool matching `copies`.
+    pool: CopySlotPool,
+    /// Per host view heap (by address): its dynamic descriptor run and
+    /// per-slot generation mirror for incremental UAV/null syncing.
+    heaps: HashMap<usize, HeapSlots>,
     /// The frame the faults were last read in.
     frame: u64,
+    /// Last frame on which unmapped-window reclamation scanned `copies`.
+    last_reclaim_frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     /// True once commit headroom fell below `commit_floor_bytes()` this frame.
@@ -498,6 +650,44 @@ struct Memory {
 unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+
+/// The copy numbers (`Shadow::id`) of every active copy numbered for
+/// raw-address access: the ones a structure-builder dispatch can write on the
+/// card. Diagnostics only (`crate::host::NUMBERED_FETCHED`).
+pub(crate) fn numbered_ids() -> std::collections::HashSet<u64> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or_else(Default::default, |m| {
+        m.copies.iter().flatten().map(|s| s.id()).collect()
+    })
+}
+
+/// Every active numbered raw-memory copy backed by VRAM (`Shadow::carded`):
+/// used by `Host::card_before` to re-hash `card.before` behind quarantined
+/// `SLOT_MEMORY` writer lists so raw GPU-only BVH writes never leak through
+/// stale card hashes into subsequent normal `CHECK LIST` copy-backs.
+pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or_else(Vec::new, |m| {
+        m.copies
+            .iter()
+            .flatten()
+            .filter(|s| s.carded())
+            .cloned()
+            .collect()
+    })
+}
+
+/// Periodic sweep entry point (`host.rs::sweep`): promotes buried retired slots
+/// and reclaims any loose 4 MiB windows (or released title buffers) whose
+/// backing title memory has been completely unmapped, allowing
+/// `shadow::let_go_idle` to free their host buffers back to Windows.
+pub(crate) fn reclaim_unmapped() {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let _ = m.reclaim_unmapped();
+}
 
 /// What a draw binds.
 pub(crate) struct Ready {
@@ -524,8 +714,10 @@ impl Memory {
             directory: make(u64::from(MEMORY_PAGES) * 2, "directory")?,
             faults: make(u64::from(MEMORY_FAULTS), "faults")?,
             copies: Vec::new(),
+            pool: CopySlotPool::new(),
             heaps: HashMap::new(),
             frame: u64::MAX,
+            last_reclaim_frame: 0,
             refused: Default::default(),
             commit_low: false,
             clean_frames: 0,
@@ -536,32 +728,95 @@ impl Memory {
         })
     }
 
+    /// Reclaims any numbered loose 4 MiB window (or released title buffer)
+    /// whose entire title-memory span is now unmapped (`mapped_bytes == 0`),
+    /// zeroes its directory entries, retires its `Arc<Shadow>`, and queues its
+    /// copy slot behind current GPU watermarks for safe reuse.
+    fn reclaim_unmapped(&mut self) -> usize {
+        self.pool.drain_buried(crate::host::completed_retire_mark());
+        let mark = crate::host::current_retire_mark();
+        let mut reclaimed_now = 0usize;
+        for n in 0..self.copies.len() {
+            let Some(shadow) = self.copies[n].as_ref() else {
+                continue;
+            };
+            let (first, len) = shadow.span();
+            let candidate = shadow.is_window()
+                || crate::shadow::existing(first, 1)
+                    .is_none_or(|cur| !Arc::ptr_eq(&cur, shadow));
+            if !candidate {
+                continue;
+            }
+            if crate::texture::mapped_bytes(first as *const u8, len as usize) != 0 {
+                continue;
+            }
+            // Clear the directory copy number to 0 FIRST so any concurrent GPU
+            // shader lookup routes to slot 0 (null UAV) immediately.
+            let id = n as u32 + 1;
+            let mut at = first.next_multiple_of(PAGE);
+            while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+                // SAFETY: inside the directory's mapping.
+                let entry = unsafe { self.directory.1.add((at / PAGE) as usize * 2) };
+                // SAFETY: as above; write copy_id = 0 first, then offset = 0.
+                unsafe {
+                    if entry.read() == id {
+                        entry.write_volatile(0);
+                        entry.add(1).write_volatile(0);
+                    }
+                }
+                at += PAGE;
+            }
+            if let Some(old) = self.copies[n].take() {
+                crate::host::retire(old);
+            }
+            self.pool.retire(n, mark);
+            self.stats.reclaimed += 1;
+            reclaimed_now += 1;
+        }
+        if reclaimed_now > 0 {
+            static LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let k = LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+            if k <= 20 || k.is_power_of_two() {
+                tracing::info!(
+                    reclaimed_now,
+                    reclaimed_total = self.stats.reclaimed,
+                    reused_total = self.stats.reused,
+                    active = self.pool.active(),
+                    pending_retired = self.pool.pending_retired(),
+                    "title memory by address: reclaimed unmapped raw-memory copies and queued their slots for reuse"
+                );
+            }
+        }
+        reclaimed_now
+    }
+
     /// Gives the page of `address` its copy, if it has none and the memory
-    /// is the title's. Returns `true` if a brand-new copy slot was added.
-    fn map(&mut self, address: u64, scope: TrackedScope, source: MapSource) -> bool {
+    /// is the title's. Returns `Some(slot)` if a brand-new copy slot was
+    /// populated for `shadow`.
+    fn map(&mut self, address: u64, scope: TrackedScope, source: MapSource) -> Option<usize> {
         let page = address / PAGE;
         // The last entry stays empty: addresses past the directory read it.
         if page >= u64::from(MEMORY_PAGES) - 1 {
-            return false;
+            return None;
         }
         // SAFETY: inside the directory's mapping.
         let entry = unsafe { self.directory.1.add(page as usize * 2) };
         // SAFETY: as above.
         if unsafe { entry.read() } != 0 {
-            return false;
+            return None;
         }
         let start = page * PAGE;
         // A shader's pointer, or a constant taken for an address, may be
         // anything: only memory the title has.
         if self.refused.contains(&page) {
-            return false;
+            return None;
         }
         // Reject uncommitted pages first so null-derived / unmapped addresses
         // are accounted separately from committed non-title host memory.
         if !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
             self.stats.rejected_uncommitted += 1;
-            return false;
+            return None;
         }
         // Speculative root constants require a strict registered buffer or
         // committed XMem allocation; genuine GPU faults also accept committed
@@ -579,19 +834,30 @@ impl Memory {
             self.refused.insert(page);
             self.stats.rejected_non_title += 1;
             self.stats.first_rejected_non_title.get_or_insert(start);
-            return false;
+            return None;
         }
-        // Check copy cap first, then prefer an already-allocated `Shadow`
-        // (0 bytes of new OS commit, bypassing the commit-headroom brake).
-        // Only check Windows commit headroom BEFORE calling `shadow::find`
-        // when a brand-new host buffer or 4 MiB loose window would be created.
+        // Check copy cap first (draining buried slots and reclaiming unmapped
+        // windows on demand before hitting the limit), then prefer an already-
+        // allocated `Shadow` (0 bytes of new OS commit, bypassing the commit-
+        // headroom brake).
         let limit = max_copies();
-        if self.copies.len() >= limit {
-            WRITEBACK_READY.store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.pool.active() >= limit {
+            self.pool.drain_buried(crate::host::completed_retire_mark());
+            if self.pool.active() >= limit {
+                self.reclaim_unmapped();
+                self.pool.drain_buried(crate::host::completed_retire_mark());
+            }
+        }
+        if self.pool.active() >= limit {
+            WRITEBACK_READY.store(false, Ordering::Relaxed);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
                     limit,
+                    active = self.pool.active(),
+                    pending_retired = self.pool.pending_retired(),
+                    reclaimed = self.stats.reclaimed,
+                    reused = self.stats.reused,
                     from_root = self.stats.from_root,
                     from_const = self.stats.from_const,
                     from_fault = self.stats.from_fault,
@@ -599,7 +865,7 @@ impl Memory {
                     "title memory by address: copy limit reached (VICTORY_MEMORY_MAX_COPIES); further raw pages read zeros"
                 );
             });
-            return false;
+            return None;
         }
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
@@ -618,12 +884,12 @@ impl Memory {
             {
                 self.commit_low = true;
                 self.clean_frames = 0;
-                WRITEBACK_READY.store(false, std::sync::atomic::Ordering::Relaxed);
+                WRITEBACK_READY.store(false, Ordering::Relaxed);
                 self.stats.rejected_commit += 1;
                 static ONCE_COMMIT: std::sync::Once = std::sync::Once::new();
                 ONCE_COMMIT.call_once(|| {
                     tracing::warn!(
-                        copies = self.copies.len(),
+                        copies = self.pool.active(),
                         floor_mib = floor >> 20,
                         from_root = self.stats.from_root,
                         from_const = self.stats.from_const,
@@ -632,33 +898,38 @@ impl Memory {
                         "title memory by address: pausing new raw-memory copies to preserve Windows commit headroom (VICTORY_MEMORY_COMMIT_FLOOR_MB)"
                     );
                 });
-                return false;
+                return None;
             }
-            let Some(s) = crate::shadow::find(start, 1)
+            crate::shadow::find(start, 1)
                 .filter(whole)
-                .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
-            else {
-                return false;
-            };
-            s
+                .or_else(|| crate::shadow::find(start, PAGE).filter(whole))?
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
-            return false;
+            return None;
         }
-        let mut added = false;
-        let n = match self.copies.iter().position(|c| Arc::ptr_eq(c, &shadow)) {
+        let mut added_slot = None;
+        let existing_slot = self
+            .copies
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &shadow)));
+        let n = match existing_slot {
             Some(n) => n,
-            None if self.copies.len() < limit => {
-                self.copies.push(shadow.clone());
-                added = true;
+            None => {
+                let n = self.pool.allocate(limit)?;
+                if n == self.copies.len() {
+                    self.copies.push(Some(shadow.clone()));
+                } else {
+                    self.copies[n] = Some(shadow.clone());
+                    self.stats.reused += 1;
+                }
+                added_slot = Some(n);
                 match source {
                     MapSource::Root => self.stats.from_root += 1,
                     MapSource::Constant => self.stats.from_const += 1,
                     MapSource::Fault => self.stats.from_fault += 1,
                 }
-                let n = self.copies.len() - 1;
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
@@ -685,7 +956,6 @@ impl Memory {
                 }
                 n
             }
-            None => return false,
         };
         let offset = shadow.offset_in(start).unwrap_or(0);
         // The offset first: a shader that sees the number sees it too.
@@ -694,10 +964,10 @@ impl Memory {
             entry.add(1).write_volatile(offset as u32);
             entry.write_volatile(n as u32 + 1);
         }
-        added
+        added_slot
     }
 
-    /// Looks up the already-mapped copy index (`0..copies.len()`) for `address`.
+    /// Looks up the already-mapped active copy index (`0..copies.len()`) for `address`.
     fn copy_of(&self, address: u64) -> Option<usize> {
         let page = address / PAGE;
         if page >= u64::from(MEMORY_PAGES) - 1 {
@@ -705,11 +975,12 @@ impl Memory {
         }
         // SAFETY: inside the directory's mapping.
         let copy = unsafe { self.directory.1.add(page as usize * 2).read() };
-        copy.checked_sub(1).map(|n| n as usize)
+        let n = copy.checked_sub(1)? as usize;
+        self.copies.get(n).is_some_and(Option::is_some).then_some(n)
     }
 
     /// The pages shaders found empty since the last frame.
-    fn take_faults(&mut self, had_prev_frame: bool) {
+    fn take_faults(&mut self, had_prev_frame: bool, added_slots: &mut Vec<usize>) {
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -730,9 +1001,10 @@ impl Memory {
             let start = u64::from(page) * PAGE;
             if added < MAX_FAULT_COPIES_PER_FRAME
                 && !self.commit_low
-                && self.copies.len() < limit
+                && self.pool.active() < limit
             {
-                if self.map(start, TrackedScope::TitleOrReserved, MapSource::Fault) {
+                if let Some(slot) = self.map(start, TrackedScope::TitleOrReserved, MapSource::Fault) {
+                    added_slots.push(slot);
                     added += 1;
                     unmapped_title += 1;
                 } else if self.copy_of(start).is_none()
@@ -748,13 +1020,14 @@ impl Memory {
                 unmapped_title += 1;
             }
         }
-        let at_capacity = self.copies.len() >= limit;
+        let active = self.pool.active();
+        let at_capacity = active >= limit;
         if had_prev_frame {
             if unmapped_title > 0 || self.commit_low || at_capacity {
                 if self.writeback_live && auto_quarantine_enabled() {
                     tracing::warn!(
                         unmapped_title,
-                        copies = self.copies.len(),
+                        copies = active,
                         limit,
                         commit_low = self.commit_low,
                         at_capacity,
@@ -769,12 +1042,14 @@ impl Memory {
                     if !self.converged_logged && self.clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES {
                         self.converged_logged = true;
                         tracing::info!(
-                            copies = self.copies.len(),
+                            copies = active,
                             limit,
                             clean_frames = self.clean_frames,
                             from_root = self.stats.from_root,
                             from_const = self.stats.from_const,
                             from_fault = self.stats.from_fault,
+                            reclaimed = self.stats.reclaimed,
+                            reused = self.stats.reused,
                             rejected_non_title = self.stats.rejected_non_title,
                             "title memory by address: converged with 0 missing title pages (GPU-only BVH mode; set VICTORY_BVH_RAW_WRITEBACK=1 to opt into CPU writeback)"
                         );
@@ -787,12 +1062,12 @@ impl Memory {
                     // Purge any quarantined warmup GPU writes from every numbered
                     // copy (PC RAM + VRAM) before the first writeback-enabled
                     // submission diffs or copies them back to live title memory.
-                    for shadow in &self.copies {
+                    for shadow in self.copies.iter().flatten() {
                         shadow.invalidate_for_resync();
                     }
                     self.resync_pending = true;
                     tracing::info!(
-                        copies = self.copies.len(),
+                        copies = active,
                         limit,
                         clean_frames = self.clean_frames,
                         "title memory by address: converged with 0 missing title pages; auto-quarantine released for opted-in CPU writeback (resyncing copies from clean title memory)"
@@ -804,18 +1079,20 @@ impl Memory {
                     && !self.commit_low
                     && !at_capacity
                     && self.clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES,
-                std::sync::atomic::Ordering::Relaxed,
+                Ordering::Relaxed,
             );
         }
         if !pages.is_empty() {
             // Each is an access that read 0 or was dropped.
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
+            if SAID.fetch_add(1, Ordering::Relaxed) < 50 {
                 tracing::warn!(
                     pages = pages.len(),
                     added,
                     unmapped_title,
-                    copies = self.copies.len(),
+                    copies = active,
+                    reclaimed = self.stats.reclaimed,
+                    reused = self.stats.reused,
                     from_root = self.stats.from_root,
                     from_const = self.stats.from_const,
                     from_fault = self.stats.from_fault,
@@ -836,23 +1113,29 @@ impl Memory {
     /// only when `premap_neighbors` is `true` (BVH builder dispatches), while
     /// ray-traversal dispatches map only the single containing cell so CBVs do
     /// not pin speculative neighboring 4 MiB windows.
-    fn name(&mut self, address: u64, premap_neighbors: bool) {
+    fn name(&mut self, address: u64, premap_neighbors: bool, added_slots: &mut Vec<usize>) {
         if crate::shadow::extent(address).is_some() {
-            let _ = self.map(address, TrackedScope::AnyCommitted, MapSource::Root);
+            if let Some(slot) = self.map(address, TrackedScope::AnyCommitted, MapSource::Root) {
+                added_slots.push(slot);
+            }
             return;
         }
-        let _ = self.map(address, TrackedScope::AnyCommitted, MapSource::Root);
-        if !premap_neighbors || self.copies.len() >= max_copies() || self.commit_low {
+        if let Some(slot) = self.map(address, TrackedScope::AnyCommitted, MapSource::Root) {
+            added_slots.push(slot);
+        }
+        if !premap_neighbors || self.pool.active() >= max_copies() || self.commit_low {
             return;
         }
         let addr_cell = address & !(CELL - 1);
         let cells = plan_premap_cells(address, allocation_extent(address), premap_max_bytes());
         for cell in cells {
-            if self.copies.len() >= max_copies() || self.commit_low {
+            if self.pool.active() >= max_copies() || self.commit_low {
                 break;
             }
-            if cell != addr_cell {
-                let _ = self.map(cell, TrackedScope::AnyCommitted, MapSource::Root);
+            if cell != addr_cell
+                && let Some(slot) = self.map(cell, TrackedScope::AnyCommitted, MapSource::Root)
+            {
+                added_slots.push(slot);
             }
         }
     }
@@ -862,24 +1145,31 @@ impl Memory {
     /// (excluding broad virtual reservations so false-positive constants never
     /// burn copy slots; genuine shader reads inside reservations are mapped on
     /// demand by [`Self::take_faults`]).
-    fn name_speculative(&mut self, address: u64) {
-        let _ = self.map(address, TrackedScope::StrictAllocation, MapSource::Constant);
+    fn name_speculative(&mut self, address: u64, added_slots: &mut Vec<usize>) {
+        if let Some(slot) = self.map(address, TrackedScope::StrictAllocation, MapSource::Constant) {
+            added_slots.push(slot);
+        }
     }
 }
 
 /// Before a draw whose shader reads title memory by address: what its
-/// root arguments name gets its copies (`addresses`: its root views;
-/// `constants`: its root constants, see the module), every numbered copy
-/// has its view in `heap`'s run and is brought up to date when `list` is
-/// submitted (and, with opted-in `VICTORY_BVH_RAW_WRITEBACK=1` + `writes`,
-/// copied back after). None if the host cannot hold it; the draw is then
-/// dropped.
+/// root arguments name gets its copies (`addresses`: its root views /
+/// `USER_VIEW_ADDRESS` entries; `constants`: its root constants, see the
+/// module), every numbered copy has its view in `heap`'s run and is brought
+/// up to date when `list` is submitted (and, with opted-in
+/// `VICTORY_BVH_RAW_WRITEBACK=1` + `writes`, copied back after). When
+/// `raw_stores` is true and writeback is held back on the GPU
+/// (`!effective_writes`), marks `list` for post-dispatch `card.before`
+/// re-hashing so quarantined raw writes to VRAM buffers never leak into later
+/// normal `CHECK LIST` copy-backs. None if the host cannot hold it; the draw
+/// is then dropped.
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
     addresses: &[u64],
     constants: &[u32],
     writes: bool,
+    raw_stores: bool,
     is_builder: bool,
 ) -> Option<Ready> {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -888,14 +1178,22 @@ pub(crate) fn ready(
     }
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
+    let mut added_slots = Vec::new();
     if m.frame != frame {
         let had_prev_frame = m.frame != u64::MAX;
         m.frame = frame;
         m.refused.clear();
         m.commit_low = false;
-        m.take_faults(had_prev_frame);
+        m.pool.drain_buried(crate::host::completed_retire_mark());
+        if UNMAPPED_HINT.swap(false, Ordering::Relaxed)
+            || frame >= m.last_reclaim_frame.saturating_add(30)
+            || m.pool.active() * 8 >= max_copies() * 7
+        {
+            m.reclaim_unmapped();
+            m.last_reclaim_frame = frame;
+        }
+        m.take_faults(had_prev_frame, &mut added_slots);
     }
-    let numbered = m.copies.len();
     let resync_now = m.resync_pending && (writes || is_builder) && raw_writeback_enabled();
     if resync_now {
         m.resync_pending = false;
@@ -910,7 +1208,7 @@ pub(crate) fn ready(
     let scan_constants = should_scan_speculative_constants(is_builder);
     let mut touched = Vec::new();
     for &address in addresses {
-        m.name(address, scan_constants);
+        m.name(address, scan_constants, &mut added_slots);
         if !bulk_refresh && let Some(n) = m.copy_of(address) {
             touched.push(n);
         }
@@ -926,14 +1224,14 @@ pub(crate) fn ready(
                 && c >= 0x1_0000
             {
                 let addr = u64::from(c) | u64::from(high) << 32;
-                m.name_speculative(addr);
+                m.name_speculative(addr, &mut added_slots);
                 if !bulk_refresh && let Some(n) = m.copy_of(addr) {
                     touched.push(n);
                 }
             }
             if c >= 0x0100_0000 {
                 let addr = u64::from(c) << 8;
-                m.name_speculative(addr);
+                m.name_speculative(addr, &mut added_slots);
                 if !bulk_refresh && let Some(n) = m.copy_of(addr) {
                     touched.push(n);
                 }
@@ -944,54 +1242,80 @@ pub(crate) fn ready(
         writes,
         m.clean_frames,
         m.commit_low,
-        m.copies.len() >= max_copies(),
+        m.pool.active() >= max_copies(),
         auto_quarantine_enabled(),
         raw_writeback_enabled(),
     );
     let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
+    let binding = match m.heaps.entry(key) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
             // Held for the heap's life: not given back with a list's slots.
             let base = heap.dynamic(MAX_COPIES_LIMIT + 1)?;
             heap.null_raw_uav_at(base);
-            (base, 0)
+            e.insert(HeapSlots {
+                base,
+                revision: u64::MAX,
+                synced_gen: Vec::new(),
+            })
         }
     };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+    let base = binding.base;
+    let rev = m.pool.revision();
+    if binding.revision != rev {
+        if binding.synced_gen.len() < m.copies.len() {
+            binding.synced_gen.resize(m.copies.len(), 0);
+        }
+        for (n, synced) in binding.synced_gen.iter_mut().enumerate().take(m.copies.len()) {
+            let slot_gen = m.pool.slot_gen(n);
+            if *synced != slot_gen {
+                match &m.copies[n] {
+                    Some(shadow) => {
+                        let (_, len) = shadow.span();
+                        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+                    }
+                    None => {
+                        heap.null_raw_uav_at(base + 1 + n as u32);
+                    }
+                }
+                *synced = slot_gen;
+            }
+        }
+        binding.revision = rev;
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
     // Once per list, and for copies numbered since: the builder alone
     // dispatches hundreds of times a frame. Read-only traversal lists skip
-    // bulk-refreshing all 384-640 BVH copies already refreshed by the builder
-    // lists, refreshing only newly added and explicitly named copies.
+    // bulk-refreshing all BVH copies already refreshed by the builder lists,
+    // refreshing only newly added and explicitly named copies.
     const READ: usize = usize::MAX - 0x6d;
     const WRITE: usize = usize::MAX - 0x6e;
     let first_read = list.first_use(READ);
     let first_write = effective_writes && list.first_use(WRITE);
+    if raw_stores && !effective_writes {
+        list.note_quarantined_raw_write();
+    }
     if bulk_refresh {
-        for (n, shadow) in m.copies.iter().enumerate() {
+        for (n, slot) in m.copies.iter().enumerate() {
+            let Some(shadow) = slot.as_ref() else {
+                continue;
+            };
+            let newly_added = added_slots.contains(&n);
             let (start, len) = shadow.span();
-            if resync_now || first_read || n >= numbered {
+            if resync_now || first_read || newly_added {
                 shadow.refresh(list, start, len);
             }
-            if effective_writes && (first_write || n >= numbered) {
+            if effective_writes && (first_write || newly_added) {
                 shadow.gpu_writes(list, start, len);
             }
         }
     } else {
-        for shadow in &m.copies[numbered..] {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
-        }
+        touched.extend(added_slots);
         touched.sort_unstable();
         touched.dedup();
         for n in touched {
-            if n < numbered {
-                let (start, len) = m.copies[n].span();
-                m.copies[n].refresh(list, start, len);
+            if let Some(Some(shadow)) = m.copies.get(n) {
+                let (start, len) = shadow.span();
+                shadow.refresh(list, start, len);
             }
         }
     }
@@ -1103,7 +1427,7 @@ mod tests {
         let floor = DEFAULT_COMMIT_FLOOR_MIB * MIB;
         assert_eq!(DEFAULT_PREMAP_MIB, 8);
         assert_eq!(MAX_COPIES_LIMIT, 2047);
-        assert_eq!(DEFAULT_MAX_COPIES, 1536);
+        assert_eq!(DEFAULT_MAX_COPIES, 896);
         assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
         const { assert!(!DEFAULT_RAW_WRITEBACK) };
         assert!(has_commit_headroom(floor, floor));
@@ -1190,9 +1514,46 @@ mod tests {
         assert!(allow_tracked_mapping(false, false, true));
         assert!(!allow_tracked_mapping(false, false, false));
 
-        // Only BVH builder dispatches scan root constants speculatively and
-        // pre-map neighboring 4 MiB loose cells.
+        // Only BVH builder dispatches scan root constants speculatively,
+        // pre-map `Root::View` addresses, and pre-map neighboring 4 MiB cells.
         assert!(should_scan_speculative_constants(true));
         assert!(!should_scan_speculative_constants(false));
+        assert!(should_premap_root_views(true));
+        assert!(!should_premap_root_views(false));
+    }
+
+    #[test]
+    fn copy_slot_pool_retires_behind_gpu_watermarks_and_reuses_slots() {
+        let mut pool = CopySlotPool::new();
+        assert!(pool.is_empty());
+        assert_eq!(pool.allocate(2), Some(0));
+        assert_eq!(pool.allocate(2), Some(1));
+        // Soft cap reached: refuses a third active copy.
+        assert_eq!(pool.allocate(2), None);
+        assert_eq!(pool.active(), 2);
+        let gen0_before = pool.slot_gen(0);
+
+        // Retire slot 0 at GPU watermark (direct=5, up=2, down=3): active drops
+        // to 1 immediately, slot 0's generation bumps so heaps null its UAV,
+        // and slot 0 is held out of reuse until all three queues pass mark.
+        pool.retire(0, (5, 2, 3));
+        assert_eq!(pool.active(), 1);
+        assert_eq!(pool.pending_retired(), 1);
+        assert!(pool.slot_gen(0) > gen0_before);
+        // Not buried yet (down queue behind): cannot reuse slot 0, so allocates
+        // fresh backing slot 2 while still honoring active <= 2.
+        assert_eq!(pool.drain_buried((5, 2, 2)), 0);
+        assert_eq!(pool.allocate(2), Some(2));
+        assert_eq!(pool.active(), 2);
+        assert_eq!(pool.allocate(2), None);
+
+        // Once GPU queues complete (5, 2, 3), slot 0 becomes reusable after
+        // another slot frees active capacity.
+        assert_eq!(pool.drain_buried((5, 2, 3)), 1);
+        assert_eq!(pool.pending_retired(), 0);
+        pool.retire(1, (6, 2, 3));
+        assert_eq!(pool.allocate(2), Some(0));
+        assert_eq!(pool.active(), 2);
+        assert_eq!(pool.len(), 3);
     }
 }

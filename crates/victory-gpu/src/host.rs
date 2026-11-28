@@ -210,6 +210,7 @@ fn sweep() {
     // Drain objects whose copy-queue watermarks have completed since the last
     // direct-queue bury before checking COM refcounts in the sweeps below.
     bury(FINISHED.load(Ordering::Acquire));
+    crate::memory::reclaim_unmapped();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -890,6 +891,16 @@ pub(crate) struct HostList {
     /// The records its draws read from slots that its prelude fills
     /// (`crate::indirect::gather`).
     gather: Mutex<Gather>,
+    /// Copies in the card's memory that a quarantined structure-builder
+    /// dispatch of this list may write on the card without declaring them
+    /// (`HostList::note_quarantined_card_write`): the compare's hashes of
+    /// them are made again behind the list (`Host::card_before`).
+    quarantined: Mutex<Vec<std::sync::Arc<crate::shadow::Shadow>>>,
+    /// Whether this list ran a quarantined raw-memory (`SLOT_MEMORY`) writer
+    /// whose writes were kept GPU-only (`HostList::note_quarantined_raw_write`),
+    /// requiring post-list `card.before` re-hashing of all carded copies in
+    /// `crate::memory`.
+    quarantined_raw: std::sync::atomic::AtomicBool,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -1992,6 +2003,91 @@ fn rehash_runs() -> bool {
 /// hashed, and compare passes after the lists.
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Since the last frame-rate line: pieces fetched from the card, and their
+/// bytes, that lie in copies also numbered for raw-address access
+/// (`crate::memory`), i.e. copies a structure-builder dispatch can write on
+/// the card without declaring them (diagnostics for the builder's writes
+/// reaching the compare, see `note_numbered_fetch`).
+static NUMBERED_FETCHED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the start: host lists cut to keep quarantined structure-builder
+/// writes off the same list as normal card-backed shader writes; rehash
+/// lists emitted behind quarantined lists; pieces rehashed there; mixed
+/// submissions split into isolated normal/quarantined batches.
+static QUARANTINE_REHASH: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn note_quarantine_list_cut() {
+    QUARANTINE_REHASH[0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Partitions a submission's command lists into maximal contiguous batches so
+/// lists carrying quarantined GPU-only writes (`has_quarantined_writes`) never
+/// share a `CHECK LIST` batch with lists carrying normal card-backed
+/// `Step::GpuWrite` ranges (`has_normal_card_gpu_writes`).
+///
+/// When a submission has no conflict (no quarantined list, or no normal card
+/// `GpuWrite` list), returns a single `[0..lists.len()]` batch with zero
+/// splitting overhead.
+pub fn partition_quarantine_batches(lists: &[(bool, bool)]) -> Vec<std::ops::Range<usize>> {
+    if lists.is_empty() {
+        return Vec::new();
+    }
+    let any_quarantined = lists.iter().any(|&(q, _)| q);
+    let any_normal_write = lists.iter().any(|&(_, n)| n);
+    if !any_quarantined || !any_normal_write {
+        return std::iter::once(0..lists.len()).collect();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut chunk_q = lists[0].0;
+    let mut chunk_n = lists[0].1;
+    for (i, &(q, n)) in lists.iter().enumerate().skip(1) {
+        if (chunk_q && n) || (chunk_n && q) {
+            out.push(start..i);
+            start = i;
+            chunk_q = q;
+            chunk_n = n;
+        } else {
+            chunk_q |= q;
+            chunk_n |= n;
+        }
+    }
+    out.push(start..lists.len());
+    out
+}
+
+/// Counts into [`NUMBERED_FETCHED`] the pieces `(copy, bytes)` about to be
+/// fetched that lie in copies numbered by `crate::memory`.
+fn note_numbered_fetch<'a>(pieces: impl Iterator<Item = (&'a crate::shadow::Shadow, u64)>) {
+    let pieces: Vec<_> = pieces.filter(|(shadow, _)| shadow.carded()).collect();
+    if pieces.is_empty() {
+        return;
+    }
+    let numbered = crate::memory::numbered_ids();
+    let (n, bytes) = pieces
+        .iter()
+        .filter(|(shadow, _)| numbered.contains(&shadow.id()))
+        .fold((0u64, 0u64), |(n, bytes), (_, len)| (n + 1, bytes + len));
+    NUMBERED_FETCHED[0].fetch_add(n, Ordering::Relaxed);
+    NUMBERED_FETCHED[1].fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Current `(direct, copy-up, copy-down)` submission watermarks, matching what
+/// [`retire`] stamps on deferred object drops.
+pub(crate) fn current_retire_mark() -> (u64, u64, u64) {
+    let started = STARTED.load(Ordering::Acquire);
+    let (up, down) = crate::queue2::sent_marks();
+    (started, up, down)
+}
+
+/// Completed `(direct, copy-up, copy-down)` GPU watermarks, matching what
+/// [`bury`] checks with [`can_bury`].
+pub(crate) fn completed_retire_mark() -> (u64, u64, u64) {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let (up_done, down_done) = crate::queue2::completed_marks();
+    (finished, up_done, down_done)
+}
+
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
 /// default). The pieces the card's compare found differing come down in
@@ -2022,6 +2118,12 @@ struct CardPlan {
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
+    /// Per-list rehash passes inserted right behind lists that wrote card
+    /// copies under quarantine (`runs` index, command list): keeps `card.before`
+    /// current for quarantined builder writes so no later normal compare in
+    /// the same or a subsequent submission flags and relays them back to CPU
+    /// title memory.
+    rehashes: Vec<(usize, ID3D12CommandList)>,
     /// The copies whose card side was brought up to date, alive until the
     /// submission has run.
     _synced: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -2539,6 +2641,37 @@ mod relay_tests {
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    #[test]
+    fn quarantine_batches_split_only_when_quarantined_and_normal_card_writes_mix() {
+        use super::partition_quarantine_batches;
+        assert!(partition_quarantine_batches(&[]).is_empty());
+        // Pure normal or pure quarantined submissions never split.
+        assert_eq!(
+            partition_quarantine_batches(&[(false, true), (false, false), (false, true)]),
+            vec![0..3]
+        );
+        assert_eq!(
+            partition_quarantine_batches(&[(true, false), (true, false), (false, false)]),
+            vec![0..3]
+        );
+        // Mixed normal card writes and quarantined builder lists split at every boundary.
+        assert_eq!(
+            partition_quarantine_batches(&[(false, true), (true, false), (false, true)]),
+            vec![0..1, 1..2, 2..3]
+        );
+        assert_eq!(
+            partition_quarantine_batches(&[
+                (false, false),
+                (false, true),
+                (true, false),
+                (true, false),
+                (false, false),
+                (false, true),
+            ]),
+            vec![0..2, 2..5, 5..6]
+        );
     }
 }
 
@@ -4013,6 +4146,8 @@ impl Host {
                 meter: AtomicU32::new(u32::MAX),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 gather: Mutex::default(),
+                quarantined: Mutex::default(),
+                quarantined_raw: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -4290,7 +4425,17 @@ impl Host {
                 second.sent_up(&self.queue, sent_as);
             }
         };
-        if declared.is_empty() && dirty.is_empty() {
+        let mut quarantined_lists: Vec<(usize, Vec<Arc<crate::shadow::Shadow>>)> = Vec::new();
+        let mut any_raw_quarantined = false;
+        for (idx, list) in runs.iter().enumerate() {
+            let noted = list.quarantined_cards();
+            let raw = list.has_quarantined_raw_writes();
+            any_raw_quarantined |= raw;
+            if !noted.is_empty() || raw {
+                quarantined_lists.push((idx, noted));
+            }
+        }
+        if declared.is_empty() && dirty.is_empty() && quarantined_lists.is_empty() {
             numbered();
             return None;
         }
@@ -4464,12 +4609,118 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
+            rehashes: Vec::new(),
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
             sent_as,
             inflight: false,
             inflight_landed: 0,
         };
+        // Behind each list that ran a quarantined builder writing card-backed
+        // buffers, re-hash those buffers' `card.before` (compare mode 0: store
+        // hashes only, never touch `differs`) so the quarantined bytes on the
+        // card never leak into a later normal compare pass and CPU copy-back.
+        // One re-hash behind the last such list, over the union of what every
+        // such list may have written, leaving out copies a normal list declared
+        // at or before it in this submission: those hashes would then absorb
+        // legitimate shader writes the compare must still find.
+        if let Some(idx) = quarantined_lists.last().map(|q| q.0) {
+            let declared_before: std::collections::HashSet<usize> = runs[..=idx]
+                .iter()
+                .flat_map(|list| {
+                    list.deferred()
+                        .copies
+                        .iter()
+                        .filter_map(|step| match step {
+                            Step::GpuWrite(shadow, ..) => Some(Arc::as_ptr(shadow) as usize),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let raw_copies = if any_raw_quarantined {
+                crate::memory::carded_copies()
+            } else {
+                Vec::new()
+            };
+            let mut targets: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+            for shadow in quarantined_lists
+                .iter()
+                .flat_map(|(_, shadows)| shadows.iter())
+                .chain(raw_copies.iter())
+            {
+                if declared_before.contains(&(Arc::as_ptr(shadow) as usize))
+                    || !shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                    || targets.iter().any(|t| Arc::ptr_eq(t, shadow))
+                {
+                    continue;
+                }
+                targets.push(shadow.clone());
+            }
+            if !targets.is_empty() {
+                let Some(rehash) = work.check.pop().or_else(|| self.make_prelude()) else {
+                    fail(format_args!("no host list to re-hash quarantined card copies"));
+                };
+                let (allocator, list) = &rehash;
+                let mut pieces_hashed = 0u64;
+                // SAFETY: recycled list whose last run finished; live card buffers
+                // kept alive in `plan._synced` until `card_done`.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<ID3D12CommandList> {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                        let timed = crate::cardmeter::begin(list, crate::cardmeter::Kind::Sync);
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for shadow in &targets {
+                            let Some((_, Some(before), size)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            let run = shadow.card_run(0, usize::MAX);
+                            let groups = card_hash_dispatch_groups(run.pieces, work.wide);
+                            if groups == 0 {
+                                continue;
+                            }
+                            let hashed = shadow.card_hashed().unwrap_or(size) as u32;
+                            if work.wide {
+                                let constants = [run.first, run.skew, hashed, run.pieces, 0, 0, groups];
+                                list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                            } else {
+                                let constants = [run.first, run.skew, hashed, run.pieces, 0, 0];
+                                list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            }
+                            list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            list.Dispatch(groups, 1, 1);
+                            pieces_hashed += u64::from(run.pieces);
+                        }
+                        crate::cardmeter::end(list, timed);
+                        list.Close()?;
+                        list.cast()
+                    })()
+                };
+                match recorded {
+                    Ok(cmd) => {
+                        plan.rehashes.push((idx, cmd));
+                        plan._synced.extend(targets);
+                        QUARANTINE_REHASH[1].fetch_add(1, Ordering::Relaxed);
+                        QUARANTINE_REHASH[2].fetch_add(pieces_hashed, Ordering::Relaxed);
+                    }
+                    Err(e) => fail(format_args!("quarantined card re-hash list could not be recorded ({e})")),
+                }
+                plan.lists.push((true, rehash));
+            }
+        }
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
@@ -4766,6 +5017,7 @@ impl Host {
         for page in overlap_pages {
             crate::backreads::demote_page(page, crate::backreads::DemoteReason::Overlap);
         }
+        note_numbered_fetch(pieces.iter().map(|(shadow, lo, hi, _)| (&**shadow, (hi - lo) as u64)));
         BESIDE_STATS[0].fetch_add(again, Ordering::Relaxed);
         if pieces.is_empty() {
             if inflight_fetch() {
@@ -5233,6 +5485,7 @@ impl Host {
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
+            note_numbered_fetch(pieces.iter().map(|&(i, lo, hi, _)| (&*plan.ranges[i].shadow, (hi - lo) as u64)));
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
                 let size = total.next_multiple_of(16 << 20);
                 work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
@@ -5350,6 +5603,20 @@ impl Host {
         // Behind what the queues were given before it and have not run
         // yet (`crate::queue::behind`).
         crate::queue::before_sync();
+        if crate::shadow::cards() && runs.len() > 1 {
+            let flags: Vec<(bool, bool)> = runs
+                .iter()
+                .map(|l| (l.has_quarantined_writes(), l.has_normal_card_gpu_writes()))
+                .collect();
+            let batches = partition_quarantine_batches(&flags);
+            if batches.len() > 1 {
+                QUARANTINE_REHASH[3].fetch_add(1, Ordering::Relaxed);
+                for range in batches {
+                    let _ = self.submit(&runs[range], false);
+                }
+                return;
+            }
+        }
         let _ = self.submit(runs, false);
     }
 
@@ -5360,6 +5627,54 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+        if order.is_empty() {
+            crate::list::recycle(lists, &order);
+            return;
+        }
+        if crate::shadow::cards() && order.len() > 1 {
+            let flags: Vec<(bool, bool)> = order
+                .iter()
+                .map(|&i| {
+                    let host = lists[i].host();
+                    (host.has_quarantined_writes(), host.has_normal_card_gpu_writes())
+                })
+                .collect();
+            let batches = partition_quarantine_batches(&flags);
+            if batches.len() > 1 {
+                QUARANTINE_REHASH[3].fetch_add(1, Ordering::Relaxed);
+                let mut seen = std::collections::HashSet::with_capacity(order.len());
+                let unique = order.iter().all(|&i| seen.insert(i));
+                if unique {
+                    let mut slots: Vec<Option<crate::list::Detached>> =
+                        lists.into_iter().map(Some).collect();
+                    for range in batches {
+                        let batch_lists: Vec<crate::list::Detached> = order[range]
+                            .iter()
+                            .filter_map(|&i| slots[i].take())
+                            .collect();
+                        let batch_order: Vec<usize> = (0..batch_lists.len()).collect();
+                        self.execute_late_batch(batch_lists, batch_order);
+                    }
+                    let leftover: Vec<crate::list::Detached> =
+                        slots.into_iter().flatten().collect();
+                    if !leftover.is_empty() {
+                        crate::list::recycle(leftover, &[]);
+                    }
+                } else {
+                    for range in batches {
+                        let runs: Vec<&HostList> =
+                            order[range].iter().map(|&i| lists[i].host()).collect();
+                        let _ = self.submit(&runs, false);
+                    }
+                    crate::list::recycle(lists, &order);
+                }
+                return;
+            }
+        }
+        self.execute_late_batch(lists, order);
+    }
+
+    fn execute_late_batch(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -5741,6 +6056,20 @@ impl Host {
             settled += settling.elapsed();
         }
         let card = self.card_before(runs, flown, *submitted);
+        // Splice any post-quarantine rehash lists right behind the quarantined
+        // list that produced them (in reverse index order so earlier offsets
+        // stay valid), then append the submission's compare list at the end.
+        if let Some(rehashes) = card.as_ref().map(|c| &c.rehashes)
+            && !rehashes.is_empty()
+        {
+            for &(run_idx, ref cmd) in rehashes.iter().rev() {
+                let insert_at = firsts.get(run_idx + 1).copied().unwrap_or(lists.len());
+                lists.insert(insert_at, Some(cmd.clone()));
+                for f in firsts.iter_mut().skip(run_idx + 1) {
+                    *f += 1;
+                }
+            }
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -6292,6 +6621,8 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.quarantined.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.quarantined_raw.store(false, Ordering::Relaxed);
         {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
             let Gather { closed, sets, spare, .. } = &mut *gather;
@@ -6886,6 +7217,49 @@ impl HostList {
         }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && !self.has_quarantined_writes()
+    }
+
+    /// A quarantined structure-builder dispatch of this list may write
+    /// `shadow` (a copy in the card's memory) on the card without declaring
+    /// it: its bytes stay on the card and are not copied back.
+    pub(crate) fn note_quarantined_card_write(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let mut noted = self.quarantined.lock().unwrap_or_else(|e| e.into_inner());
+        if !noted.iter().any(|s| std::sync::Arc::ptr_eq(s, shadow)) {
+            noted.push(shadow.clone());
+        }
+    }
+
+    /// A quarantined raw-memory (`SLOT_MEMORY`) writer on this list may write
+    /// any card-backed copy numbered in `crate::memory` without declaring it.
+    pub(crate) fn note_quarantined_raw_write(&self) {
+        self.quarantined_raw.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a quarantined raw-memory writer ran on this list.
+    fn has_quarantined_raw_writes(&self) -> bool {
+        self.quarantined_raw.load(Ordering::Relaxed)
+    }
+
+    /// Whether a quarantined dispatch of the list may write copies in the
+    /// card's memory unseen.
+    pub(crate) fn has_quarantined_writes(&self) -> bool {
+        self.quarantined_raw.load(Ordering::Relaxed)
+            || !self.quarantined.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether the list declares shader writes to a copy in the card's memory
+    /// (what the compare behind the submission looks for).
+    pub(crate) fn has_normal_card_gpu_writes(&self) -> bool {
+        self.deferred()
+            .copies
+            .iter()
+            .any(|step| matches!(step, Step::GpuWrite(shadow, ..) if shadow.carded()))
+    }
+
+    /// The copies [`HostList::note_quarantined_card_write`] noted.
+    fn quarantined_cards(&self) -> Vec<std::sync::Arc<crate::shadow::Shadow>> {
+        self.quarantined.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Notes a pipeline the list binds; called where it is bound.
@@ -8135,6 +8509,7 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
+        let numbered = [0, 1].map(|i| NUMBERED_FETCHED[i].swap(0, Ordering::Relaxed));
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
@@ -8205,7 +8580,8 @@ impl Meter {
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); in numbered raw copies: {:.0} fetched ({:.1} MB); \
+                     quarantine rehashes since start: {} cuts, {} splits, {} lists, {} pieces",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
@@ -8215,7 +8591,13 @@ impl Meter {
                     per_frame(3),
                     per_frame(4) / 1e6,
                     per_frame(5),
-                    per_frame(6) / 1e3
+                    per_frame(6) / 1e3,
+                    numbered[0] as f64 / frames,
+                    numbered[1] as f64 / frames / 1e6,
+                    QUARANTINE_REHASH[0].load(Ordering::Relaxed),
+                    QUARANTINE_REHASH[3].load(Ordering::Relaxed),
+                    QUARANTINE_REHASH[1].load(Ordering::Relaxed),
+                    QUARANTINE_REHASH[2].load(Ordering::Relaxed)
                 );
             }
             tracing::info!(

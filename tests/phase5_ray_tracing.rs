@@ -5,12 +5,12 @@
 
 #[cfg(windows)]
 use victory_gpu::{
-    AUTO_QUARANTINE_CLEAN_FRAMES, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES,
+    AUTO_QUARANTINE_CLEAN_FRAMES, CopySlotPool, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES,
     DEFAULT_PREMAP_MIB, DEFAULT_RAW_WRITEBACK, MAX_COPIES_LIMIT, allocation_extent,
     allow_raw_memory_writeback, allow_tracked_mapping, code_stores_raw_memory,
-    has_commit_headroom, is_tracked_title, plan_premap_cells, should_bulk_refresh,
-    should_scan_speculative_constants, title_memory_alloc, title_memory_free,
-    title_memory_reserve, title_memory_unreserve,
+    has_commit_headroom, is_tracked_title, partition_quarantine_batches, plan_premap_cells,
+    should_bulk_refresh, should_premap_root_views, should_scan_speculative_constants,
+    title_memory_alloc, title_memory_free, title_memory_reserve, title_memory_unreserve,
 };
 use victory_shader::emit::{
     MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_VIEW_ADDRESSES,
@@ -37,7 +37,7 @@ fn raw_memory_premap_covers_full_bvh_allocation_and_bounds_large_pools() {
     const MIB: u64 = 1 << 20;
     assert_eq!(DEFAULT_PREMAP_MIB, 8);
     assert_eq!(MAX_COPIES_LIMIT, 2047);
-    assert_eq!(DEFAULT_MAX_COPIES, 1536);
+    assert_eq!(DEFAULT_MAX_COPIES, 896);
     assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
     const { assert!(!DEFAULT_RAW_WRITEBACK) };
 
@@ -161,6 +161,8 @@ fn traversal_skips_bulk_refresh_and_auto_quarantine_gates_full_mode_until_conver
     assert!(should_bulk_refresh(false, false, true, true));
     assert!(should_scan_speculative_constants(true));
     assert!(!should_scan_speculative_constants(false));
+    assert!(should_premap_root_views(true));
+    assert!(!should_premap_root_views(false));
 
     // Default GPU-only BVH mode (`raw_writeback_opt_in = false`) keeps BVH
     // builder writes strictly on host GPU Shadow copies (0 loose-window CPU
@@ -263,4 +265,46 @@ fn xmem_virtual_reservations_are_tracked_without_polluting_premap_extents() {
 
     title_memory_unreserve(base, 32 * MIB);
     assert!(!is_tracked_title(base + 4 * MIB));
+}
+
+#[cfg(windows)]
+#[test]
+fn quarantine_batch_partition_and_copy_slot_recycling_protect_card_and_ram() {
+    // Mixed submissions containing both normal card-backed GPU writes and
+    // quarantined BVH builder writes must split into isolated batches so
+    // `CHECK LIST` never compares stale `card.before` hashes against builder writes.
+    assert_eq!(
+        partition_quarantine_batches(&[(false, true), (true, false), (false, true)]),
+        vec![0..1, 1..2, 2..3]
+    );
+    // Unmixed submissions stay in a single batch with zero splitting overhead.
+    let normal_only = partition_quarantine_batches(&[(false, true), (false, false), (false, true)]);
+    assert_eq!(normal_only.len(), 1);
+    assert_eq!(normal_only[0], 0..3);
+    let quarantined_only = partition_quarantine_batches(&[(true, false), (true, false)]);
+    assert_eq!(quarantined_only.len(), 1);
+    assert_eq!(quarantined_only[0], 0..2);
+
+    // Unmapped cutscene windows retired behind GPU watermarks must NOT be
+    // recycled while in-flight work can still index their descriptor slot, and
+    // MUST recycle cleanly once all three queues (direct, copy-up, copy-down)
+    // have passed the retirement watermark.
+    let mut pool = CopySlotPool::new();
+    assert_eq!(pool.allocate(2), Some(0));
+    assert_eq!(pool.allocate(2), Some(1));
+    assert_eq!(pool.allocate(2), None);
+    let rev_before = pool.revision();
+    pool.retire(0, (10, 4, 7));
+    assert_eq!(pool.active(), 1);
+    assert_eq!(pool.pending_retired(), 1);
+    assert!(pool.revision() > rev_before);
+    // Copy-down queue not caught up yet: slot 0 stays quarantined from reuse.
+    assert_eq!(pool.drain_buried((10, 4, 6)), 0);
+    assert_eq!(pool.allocate(2), Some(2));
+    assert_eq!(pool.active(), 2);
+    // Once all queues pass (10, 4, 7), slot 0 re-enters the free pool and is reused.
+    assert_eq!(pool.drain_buried((10, 4, 7)), 1);
+    pool.retire(1, (11, 4, 7));
+    assert_eq!(pool.allocate(2), Some(0));
+    assert_eq!(pool.active(), 2);
 }

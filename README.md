@@ -294,14 +294,28 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   (`should_scan_speculative_constants`), preventing read-only traversal shaders from burning ~450
   permanent 4 MiB loose windows (`1536` cap hit in 54 s, `unmapped_title = 41–186`, `7.3 GB`
   windows); (3) set `VICTORY_CARD_WINDOWS_MB=0` alongside `VICTORY_CARD_BUFFERS_MB=1280` in local
-  launchers to return `+484 MB` of dedicated RTX 4070 VRAM to face/character/world textures (curing
-  Round 7's `1,849` out-of-room passes while keeping `0 MB` spilled title buffers).
-- **Added 21 Phase 5 tests (7 in `victory-shader` incl. 4 hardware RTX 4070 GPU tests, 8 in
-  `victory-gpu` + 6 integration tests in `tests/phase5_ray_tracing.rs`; workspace total: 656
+  launchers to return `+484 MB` of dedicated RTX 4070 VRAM; (d) in Round 8 live testing (frame
+  time improved to ~`250 ms` / ~`4.5 FPS`, 0 crashes, `1.5 GB` free VRAM), isolated three root
+  causes fixed in Round 9: (1) **post-quarantine `card.before` GPU rehash + mixed list/batch
+  isolation** (`draw.rs`, `list.rs`, `host.rs`: `QUARANTINED_STORES`, `maybe_cut_for_quarantine`,
+  `partition_quarantine_batches`, and a post-quarantine `CARD_COMPARE_WIDE` mode-0 rehash list),
+  closing the leak where quarantined BVH builder writes into `card.is_some()` VRAM buffers were
+  flagged by subsequent normal `CHECK LIST`s against stale `card.before` hashes (`1,649–2,428`
+  fetched pieces / `102.7–152.6 MB` vs `962–1,336` / `58.0–81.3 MB` in Phase 4 — the root cause
+  of severe stretched vertex spikes and missing character heads); (2) **GPU-watermark-gated
+  unmapped loose-window reclamation (`CopySlotPool` + `reclaim_unmapped` + `null_raw_uav_at`),
+  builder-only `Root::View` pre-mapping (`should_premap_root_views`), and `DEFAULT_MAX_COPIES = 896`**
+  (`memory.rs`, `draw.rs`, `host.rs`), ending the permanent pinning of `1,738` loose 4 MiB windows
+  (`7,076 MB`) that drove host RAM to 99% of 32 GB and up to 10 GB of Windows swap; (3) tuned
+  local launchers to `VICTORY_CARD_WINDOWS_MB=256` + `VICTORY_CARD_BUFFERS_MB=1280` to move the
+  64 hottest vertex/index windows back into RTX 4070 VRAM (targeting Round 8's `156–168 ms` GPU
+  regression) while retaining `~1.25 GB` VRAM headroom.
+- **Added 24 Phase 5 tests (7 in `victory-shader` incl. 4 hardware RTX 4070 GPU tests, 10 in
+  `victory-gpu` + 7 integration tests in `tests/phase5_ray_tracing.rs`; workspace total: 659
   passed, 0 failed, 12 ignored)** and documented architecture, live benchmarks, and switches in
-  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 8 live RTX 4070 Full Mode
-  copy-back recovery (~15–25 ms), spike elimination, face texture restoration, and sustained
-  unmapped_title=0 convergence remain pending user re-run.]`
+  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 9 live RTX 4070 Full Mode
+  spike/missing-head elimination via card.before rehash, RAM/swap reduction via CopySlotPool, and
+  GPU speedup with 1280/256 MB VRAM remain pending user re-run.]`
 
 ### Newest (2026-11-25, night UTC)
 

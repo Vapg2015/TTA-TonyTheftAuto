@@ -90,18 +90,21 @@ pub use device::unknown_pipeline_calls;
 #[cfg(windows)]
 pub use draw::{MAX_GATHER_CUTS, should_cut_for_gather, texture_stage_budget};
 #[cfg(windows)]
-pub use host::{can_bury, card_hash_dispatch_groups, on_failure, vram_idle_ms};
+pub use host::{
+    can_bury, card_hash_dispatch_groups, on_failure, partition_quarantine_batches, vram_idle_ms,
+};
 #[cfg(windows)]
 pub use indirect::compute_dispatch_x_chunks;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use memory::{
-    AUTO_QUARANTINE_CLEAN_FRAMES, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES,
+    AUTO_QUARANTINE_CLEAN_FRAMES, CopySlotPool, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES,
     DEFAULT_PREMAP_MIB, DEFAULT_RAW_WRITEBACK, MAX_COPIES_LIMIT, allocation_extent,
     allow_raw_memory_writeback, allow_tracked_mapping, has_commit_headroom, is_tracked_title,
-    plan_premap_cells, should_bulk_refresh, should_scan_speculative_constants, title_memory_alloc,
-    title_memory_free, title_memory_reserve, title_memory_unreserve,
+    plan_premap_cells, should_bulk_refresh, should_premap_root_views,
+    should_scan_speculative_constants, title_memory_alloc, title_memory_free, title_memory_reserve,
+    title_memory_unreserve,
 };
 #[cfg(windows)]
 pub use pipeline::code_stores_raw_memory;

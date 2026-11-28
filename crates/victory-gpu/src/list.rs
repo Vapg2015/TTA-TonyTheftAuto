@@ -392,6 +392,52 @@ fn maybe_cut_for_gather(
     crate::draw::GATHER_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Cuts `this` into a fresh host command list segment before mixing a
+/// quarantined BVH builder dispatch with normal card-backed `Step::GpuWrite`
+/// work (or vice versa), so `CHECK LIST` never observes quarantined raw GPU
+/// writes on the same command list and leaks them into live CPU title memory.
+#[cfg(windows)]
+fn maybe_cut_for_quarantine(this: This, compute: bool) {
+    if this.is_null() || !crate::shadow::cards() || !crate::queue::cuts() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let wants = {
+        let Some(current) = list.host.as_ref() else {
+            return;
+        };
+        let has_q = current.has_quarantined_writes();
+        let has_n = current.has_normal_card_gpu_writes();
+        // Fast path: most graphics lists never touch quarantined builders.
+        if !has_q && (!compute || !has_n) {
+            return;
+        }
+        let state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (incoming_q, incoming_n) = state.quarantine_cut_flags(compute);
+        (has_n && incoming_q) || (has_q && incoming_n)
+    };
+    if !wants {
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        return;
+    };
+    if let Some(done) = list.host.replace(fresh) {
+        done.close();
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+    crate::host::note_quarantine_list_cut();
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 #[cfg(windows)]
@@ -1715,12 +1761,14 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
+        super::maybe_cut_for_quarantine(this, false);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
+        super::maybe_cut_for_quarantine(this, true);
         with_state(this, |list, s| s.dispatch(list, x, y, z));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -1731,6 +1779,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
+        super::maybe_cut_for_quarantine(this, false);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -1749,6 +1798,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
+        super::maybe_cut_for_quarantine(this, false);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -1760,6 +1810,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
+        super::maybe_cut_for_quarantine(this, false);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -1838,6 +1889,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        maybe_cut_for_quarantine(this, kind == DISPATCH);
         maybe_cut_for_gather(this, (kind, stride, max), address, counter);
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
