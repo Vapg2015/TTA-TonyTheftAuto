@@ -5,10 +5,11 @@
 
 #[cfg(windows)]
 use victory_gpu::{
-    AUTO_QUARANTINE_CLEAN_FRAMES, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES, DEFAULT_PREMAP_MIB,
-    allocation_extent, allow_raw_memory_writeback, code_stores_raw_memory, has_commit_headroom,
-    is_tracked_title, plan_premap_cells, should_bulk_refresh, title_memory_alloc,
-    title_memory_free, title_memory_reserve, title_memory_unreserve,
+    AUTO_QUARANTINE_CLEAN_FRAMES, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES,
+    DEFAULT_PREMAP_MIB, DEFAULT_RAW_WRITEBACK, MAX_COPIES_LIMIT, allocation_extent,
+    allow_raw_memory_writeback, allow_tracked_mapping, code_stores_raw_memory,
+    has_commit_headroom, is_tracked_title, plan_premap_cells, should_bulk_refresh,
+    title_memory_alloc, title_memory_free, title_memory_reserve, title_memory_unreserve,
 };
 use victory_shader::emit::{
     MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_VIEW_ADDRESSES,
@@ -34,8 +35,10 @@ fn ray_tracing_root_srv_slots_are_distinct_and_non_overlapping() {
 fn raw_memory_premap_covers_full_bvh_allocation_and_bounds_large_pools() {
     const MIB: u64 = 1 << 20;
     assert_eq!(DEFAULT_PREMAP_MIB, 8);
-    assert_eq!(DEFAULT_MAX_COPIES, 960);
+    assert_eq!(MAX_COPIES_LIMIT, 2047);
+    assert_eq!(DEFAULT_MAX_COPIES, 1536);
     assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
+    const { assert!(!DEFAULT_RAW_WRITEBACK) };
 
     // Commit headroom guard preserves >= 256 MiB free OS commit without starving
     // under Windows' ~550 MiB dynamic-pagefile cushion (0 disables).
@@ -155,28 +158,77 @@ fn traversal_skips_bulk_refresh_and_auto_quarantine_gates_full_mode_until_conver
     assert!(should_bulk_refresh(false, false, false, false));
     assert!(should_bulk_refresh(false, false, true, true));
 
-    // Full Mode auto-quarantine waits for AUTO_QUARANTINE_CLEAN_FRAMES zero-fault
-    // frames with healthy OS commit before enabling CPU writeback.
-    assert!(!allow_raw_memory_writeback(true, 0, false, true));
+    // Default GPU-only BVH mode (`raw_writeback_opt_in = false`) keeps BVH
+    // builder writes strictly on host GPU Shadow copies (0 loose-window CPU
+    // compare, zero delayed-relay writeback races).
+    assert!(!allow_raw_memory_writeback(
+        true,
+        AUTO_QUARANTINE_CLEAN_FRAMES,
+        false,
+        false,
+        true,
+        false,
+    ));
+    assert!(!allow_raw_memory_writeback(
+        true,
+        AUTO_QUARANTINE_CLEAN_FRAMES,
+        false,
+        false,
+        false,
+        false,
+    ));
+
+    // Opt-in writeback (`VICTORY_BVH_RAW_WRITEBACK=1`) waits for
+    // AUTO_QUARANTINE_CLEAN_FRAMES zero-fault frames with healthy OS commit
+    // AND spare copy-table capacity (`!at_capacity`) before enabling CPU copy-back.
+    assert!(!allow_raw_memory_writeback(
+        true,
+        0,
+        false,
+        false,
+        true,
+        true,
+    ));
     assert!(!allow_raw_memory_writeback(
         true,
         AUTO_QUARANTINE_CLEAN_FRAMES - 1,
         false,
-        true
+        false,
+        true,
+        true,
     ));
     assert!(allow_raw_memory_writeback(
         true,
         AUTO_QUARANTINE_CLEAN_FRAMES,
         false,
-        true
+        false,
+        true,
+        true,
     ));
     assert!(!allow_raw_memory_writeback(
         true,
         AUTO_QUARANTINE_CLEAN_FRAMES,
         true,
-        true
+        false,
+        true,
+        true,
     ));
-    assert!(allow_raw_memory_writeback(true, 0, true, false));
+    assert!(!allow_raw_memory_writeback(
+        true,
+        AUTO_QUARANTINE_CLEAN_FRAMES,
+        false,
+        true,
+        true,
+        true,
+    ));
+    assert!(allow_raw_memory_writeback(
+        true,
+        0,
+        true,
+        true,
+        false,
+        true,
+    ));
 }
 
 #[cfg(windows)]
@@ -190,9 +242,20 @@ fn xmem_virtual_reservations_are_tracked_without_polluting_premap_extents() {
     assert!(!is_tracked_title(base + 4 * MIB));
     title_memory_reserve(base, 32 * MIB);
     // Reserved-only range is recognized as title memory once a page is committed,
-    // without causing `allocation_extent` to pre-map uncommitted 4 MiB cells.
+    // without causing `allocation_extent` to pre-map uncommitted 4 MiB cells or
+    // allowing speculative root constants to burn copy slots inside it.
     assert!(is_tracked_title(base + 4 * MIB));
     assert_eq!(allocation_extent(base + 4 * MIB), None);
+    assert!(!allow_tracked_mapping(
+        true,
+        allocation_extent(base + 4 * MIB).is_some(),
+        is_tracked_title(base + 4 * MIB),
+    ));
+    assert!(allow_tracked_mapping(
+        false,
+        allocation_extent(base + 4 * MIB).is_some(),
+        is_tracked_title(base + 4 * MIB),
+    ));
 
     title_memory_unreserve(base, 32 * MIB);
     assert!(!is_tracked_title(base + 4 * MIB));

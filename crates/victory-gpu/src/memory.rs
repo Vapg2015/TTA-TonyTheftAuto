@@ -38,11 +38,11 @@
 //! memory module of the layer knows and this one does not ask yet.
 //!
 //! shortcut: a copy that is numbered is kept for the rest of the run, and
-//! there are at most [`COPIES`] of them (4 MiB windows mostly: 4 GiB at
-//! most). Every dispatch of such a shader brings all numbered copies up to
-//! date and, if it can store, declares all of them written (the bytes are
-//! compared on the CPU afterwards, as for any unordered access view): a
-//! dirty-page mask written by the shader would bound both.
+//! there are at most [`MAX_COPIES_LIMIT`] of them. Every dispatch of a writing
+//! or builder shader brings all numbered copies up to date; by default
+//! (`VICTORY_BVH_RAW_WRITEBACK=0`), BVH builder writes remain GPU-only on the
+//! host copies so ray-traversal shaders read them directly without CPU diffing
+//! or relay copy-back across loose 4 MiB windows.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -54,24 +54,32 @@ use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
-/// Copies that can be numbered (the run of heap slots is one longer). A
-/// listed frame of the opening cutscene names about 50 windows.
-const COPIES: u32 = 1023;
+/// Copies that can be numbered (the run of heap slots is one longer).
+/// `HostHeap::DYNAMIC` reserves 262,144 dynamic slots; 2,048 slots (<0.8%)
+/// lets open-world streaming absorb new BVH/geometry cells without hitting a
+/// hard cap.
+pub const MAX_COPIES_LIMIT: u32 = 2047;
 /// Default soft cap on numbered raw-memory copies (`VICTORY_MEMORY_MAX_COPIES`,
-/// clamped to `1..=COPIES`): Round 4 proved raising 384 -> 640 added only +88 MB
-/// of private RAM (most copies reuse already-resident `Shadow`s) and left just
-/// 10-11 unmapped pages; 960 lets `memory.rs` converge to 0 missing pages while
-/// staying below the hard 1023 directory limit.
-pub const DEFAULT_MAX_COPIES: u32 = 960;
+/// clamped to `1..=MAX_COPIES_LIMIT`): Round 6 hit the 960 cap on open-world
+/// movement (`unmapped_title=173`); 1536 leaves generous streaming headroom
+/// while [`DEFAULT_COMMIT_FLOOR_MIB`] still bounds OS commit usage.
+pub const DEFAULT_MAX_COPIES: u32 = 1536;
 /// Minimum Windows system commit headroom (in MiB) kept free before `memory.rs`
 /// allocates brand-new raw-memory copies (`VICTORY_MEMORY_COMMIT_FLOOR_MB`; `0`
 /// disables). Already-resident `Shadow` buffers (`shadow::existing`) bypass this
 /// check because numbering them allocates 0 bytes of new OS commit.
 pub const DEFAULT_COMMIT_FLOOR_MIB: u64 = 256;
 /// Consecutive frames with zero missing committed title pages required before
-/// fault-aware auto-quarantine graduates Full Mode (`VICTORY_BVH_BUILDER=1`)
-/// to CPU copy-back (`VICTORY_BVH_AUTO_QUARANTINE=0` disables).
+/// fault-aware auto-quarantine graduates opted-in CPU copy-back
+/// (`VICTORY_BVH_RAW_WRITEBACK=1`, `VICTORY_BVH_AUTO_QUARANTINE=0` disables).
 pub const AUTO_QUARANTINE_CLEAN_FRAMES: u32 = 2;
+/// Whether raw-memory BVH builder writes are copied back to CPU title memory by
+/// default (`VICTORY_BVH_RAW_WRITEBACK=1` opts in). Default `false` keeps
+/// dynamically built BVH structures GPU-only on host `Shadow` copies (consumed
+/// GPU-to-GPU by `image_bvh*` ray-traversal shaders), avoiding both ~1.16 GB/f
+/// CPU diffing across loose 4 MiB windows and delayed-relay writeback races
+/// against reused/zeroed CPU title heap objects.
+pub const DEFAULT_RAW_WRITEBACK: bool = false;
 /// Maximum new raw-memory copies allocated from GPU fault readbacks in a
 /// single frame: converges ~265 indirect-pointer pages within 2-3 frames so
 /// the BVH builder does not spend prolonged frames with missing pages.
@@ -211,7 +219,7 @@ fn max_copies() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(DEFAULT_MAX_COPIES)
-            .clamp(1, COPIES);
+            .clamp(1, MAX_COPIES_LIMIT);
         n as usize
     })
 }
@@ -251,19 +259,50 @@ pub fn should_bulk_refresh(
 }
 
 /// Pure policy deciding whether raw-memory GPU writes should be copied back to
-/// title CPU memory on this frame. With `auto_quarantine` enabled (default),
-/// writeback waits until [`AUTO_QUARANTINE_CLEAN_FRAMES`] consecutive frames
-/// complete with zero missing committed title pages and healthy OS commit,
-/// preventing incomplete first-frame BVH builds from writing bad offsets over
-/// neighboring title objects.
+/// title CPU memory on this frame.
+///
+/// By default (`raw_writeback_opt_in == false`, `VICTORY_BVH_RAW_WRITEBACK=0`),
+/// BVH structures built by raw-memory shaders remain GPU-only on their host
+/// `Shadow` copies (consumed GPU-to-GPU by `image_bvh*` ray-traversal shaders),
+/// avoiding both ~1.16 GB/frame CPU diffing across loose 4 MiB windows and
+/// delayed-relay writeback races against reused/zeroed CPU title heap objects.
+///
+/// When explicitly opted in (`VICTORY_BVH_RAW_WRITEBACK=1`), `auto_quarantine`
+/// requires [`AUTO_QUARANTINE_CLEAN_FRAMES`] consecutive zero-fault frames,
+/// healthy OS commit headroom (`!commit_low`), and spare copy-table capacity
+/// (`!at_capacity`) before enabling CPU copy-back.
 pub fn allow_raw_memory_writeback(
     requested_writes: bool,
     clean_frames: u32,
     commit_low: bool,
+    at_capacity: bool,
     auto_quarantine: bool,
+    raw_writeback_opt_in: bool,
 ) -> bool {
     requested_writes
-        && (!auto_quarantine || (!commit_low && clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES))
+        && raw_writeback_opt_in
+        && (!auto_quarantine
+            || (!commit_low && !at_capacity && clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES))
+}
+
+/// Pure policy deciding whether a committed page may be mapped into `memory.rs`
+/// under a tracked scope:
+/// - `speculative_constant == true`: requires strictly a registered D3D12
+///   buffer or committed XMem allocation (`has_allocation_extent`), preventing
+///   false-positive root constants inside giant virtual reservations from
+///   consuming copy slots.
+/// - `speculative_constant == false` (GPU fault readbacks): accepts any tracked
+///   title allocation or virtual reservation (`is_tracked`).
+pub fn allow_tracked_mapping(
+    speculative_constant: bool,
+    has_allocation_extent: bool,
+    is_tracked: bool,
+) -> bool {
+    if speculative_constant {
+        has_allocation_extent
+    } else {
+        is_tracked
+    }
 }
 
 fn refresh_all_override() -> bool {
@@ -280,14 +319,30 @@ fn auto_quarantine_enabled() -> bool {
     })
 }
 
-/// Lock-free mirror of whether `Memory` has converged with zero missing
-/// committed title pages for [`AUTO_QUARANTINE_CLEAN_FRAMES`] frames.
+fn raw_writeback_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if DEFAULT_RAW_WRITEBACK {
+            std::env::var_os("VICTORY_BVH_RAW_WRITEBACK").is_none_or(|v| v != "0")
+        } else {
+            std::env::var_os("VICTORY_BVH_RAW_WRITEBACK").is_some_and(|v| v == "1")
+        }
+    })
+}
+
+/// Lock-free mirror of whether opted-in raw-memory CPU writeback has converged
+/// with zero missing committed title pages, healthy commit headroom, and spare
+/// copy-table capacity for [`AUTO_QUARANTINE_CLEAN_FRAMES`] frames.
 static WRITEBACK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether fault-aware auto-quarantine is currently holding back BVH builder
-/// CPU copy-back while `memory.rs` converges on all indirect-pointer pages.
+/// Whether BVH builder CPU copy-back is currently held back on the GPU:
+/// always `true` in default GPU-only BVH mode (`VICTORY_BVH_RAW_WRITEBACK=0`),
+/// and `true` under opted-in writeback while fault-aware auto-quarantine is
+/// still converging or at capacity.
 pub(crate) fn auto_quarantined() -> bool {
-    auto_quarantine_enabled() && !WRITEBACK_READY.load(std::sync::atomic::Ordering::Relaxed)
+    !raw_writeback_enabled()
+        || (auto_quarantine_enabled()
+            && !WRITEBACK_READY.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn system_commit_left_bytes() -> Option<u64> {
@@ -314,7 +369,7 @@ fn system_commit_left_bytes() -> Option<u64> {
 /// and forward node arrays in one shot). When the allocation is a larger pool
 /// (for example a 1 GiB sub-allocated heap), a bounded `max_bytes` window
 /// centered around `address` (1 cell behind + forward cells) is returned so
-/// large pools never exhaust the [`COPIES`] directory limit.
+/// large pools never exhaust the [`MAX_COPIES_LIMIT`] directory limit.
 pub fn plan_premap_cells(address: u64, alloc_span: Option<(u64, u64)>, max_bytes: u64) -> Vec<u64> {
     let max_addr = u64::from(MEMORY_PAGES - 1) * PAGE;
     if address >= max_addr {
@@ -370,6 +425,18 @@ enum MapSource {
     Fault,
 }
 
+#[derive(Clone, Copy)]
+enum TrackedScope {
+    /// Authoritative dispatch root view / `USER_VIEW_ADDRESS`: any committed page.
+    AnyCommitted,
+    /// GPU fault readback: registered D3D12 buffer, committed XMem allocation,
+    /// or XMem virtual reservation (`is_tracked_title`).
+    TitleOrReserved,
+    /// Speculative root constant: strictly a registered D3D12 buffer or
+    /// committed XMem allocation (`allocation_extent`), not a giant reservation.
+    StrictAllocation,
+}
+
 #[derive(Default)]
 struct MapStats {
     from_root: u32,
@@ -399,8 +466,10 @@ struct Memory {
     /// Consecutive frames observed with zero missing committed title pages and
     /// healthy commit headroom (gates fault-aware auto-quarantine in Full Mode).
     clean_frames: u32,
-    /// True once auto-quarantine has graduated to full writeback (for log transitions).
+    /// True once auto-quarantine has graduated to opted-in CPU writeback.
     writeback_live: bool,
+    /// True once 0-fault convergence has been logged in default GPU-only mode.
+    converged_logged: bool,
     /// True right after auto-quarantine graduates so the next writeback-enabled
     /// list forces a clean CPU -> copy + VRAM refresh of every numbered copy
     /// before declaring `gpu_writes`, purging any stale quarantined writes.
@@ -446,6 +515,7 @@ impl Memory {
             commit_low: false,
             clean_frames: 0,
             writeback_live: false,
+            converged_logged: false,
             resync_pending: false,
             stats: MapStats::default(),
         })
@@ -453,7 +523,7 @@ impl Memory {
 
     /// Gives the page of `address` its copy, if it has none and the memory
     /// is the title's. Returns `true` if a brand-new copy slot was added.
-    fn map(&mut self, address: u64, require_tracked: bool, source: MapSource) -> bool {
+    fn map(&mut self, address: u64, scope: TrackedScope, source: MapSource) -> bool {
         let page = address / PAGE;
         // The last entry stays empty: addresses past the directory read it.
         if page >= u64::from(MEMORY_PAGES) - 1 {
@@ -478,11 +548,19 @@ impl Memory {
             self.stats.rejected_uncommitted += 1;
             return false;
         }
-        // Speculative root constants and GPU fault readbacks must land inside
-        // registered title buffers, committed XMem allocations, or XMem virtual
-        // reservations so non-title process memory is never wrapped in 4 MiB
-        // permanent host copies.
-        if require_tracked && !is_tracked_title(start) {
+        // Speculative root constants require a strict registered buffer or
+        // committed XMem allocation; genuine GPU faults also accept committed
+        // pages inside XMem virtual reservations.
+        let allowed = match scope {
+            TrackedScope::AnyCommitted => true,
+            TrackedScope::StrictAllocation => {
+                allow_tracked_mapping(true, allocation_extent(start).is_some(), false)
+            }
+            TrackedScope::TitleOrReserved => {
+                allow_tracked_mapping(false, false, is_tracked_title(start))
+            }
+        };
+        if !allowed {
             self.refused.insert(page);
             self.stats.rejected_non_title += 1;
             self.stats.first_rejected_non_title.get_or_insert(start);
@@ -494,6 +572,7 @@ impl Memory {
         // when a brand-new host buffer or 4 MiB loose window would be created.
         let limit = max_copies();
         if self.copies.len() >= limit {
+            WRITEBACK_READY.store(false, std::sync::atomic::Ordering::Relaxed);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
@@ -638,7 +717,7 @@ impl Memory {
                 && !self.commit_low
                 && self.copies.len() < limit
             {
-                if self.map(start, true, MapSource::Fault) {
+                if self.map(start, TrackedScope::TitleOrReserved, MapSource::Fault) {
                     added += 1;
                     unmapped_title += 1;
                 } else if self.copy_of(start).is_none()
@@ -654,13 +733,16 @@ impl Memory {
                 unmapped_title += 1;
             }
         }
+        let at_capacity = self.copies.len() >= limit;
         if had_prev_frame {
-            if unmapped_title > 0 || self.commit_low {
+            if unmapped_title > 0 || self.commit_low || at_capacity {
                 if self.writeback_live && auto_quarantine_enabled() {
                     tracing::warn!(
                         unmapped_title,
                         copies = self.copies.len(),
+                        limit,
                         commit_low = self.commit_low,
+                        at_capacity,
                         "title memory by address: re-engaging fault-aware auto-quarantine until missing title pages map"
                     );
                     self.writeback_live = false;
@@ -668,7 +750,21 @@ impl Memory {
                 self.clean_frames = 0;
             } else {
                 self.clean_frames = self.clean_frames.saturating_add(1);
-                if !self.writeback_live
+                if !raw_writeback_enabled() {
+                    if !self.converged_logged && self.clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES {
+                        self.converged_logged = true;
+                        tracing::info!(
+                            copies = self.copies.len(),
+                            limit,
+                            clean_frames = self.clean_frames,
+                            from_root = self.stats.from_root,
+                            from_const = self.stats.from_const,
+                            from_fault = self.stats.from_fault,
+                            rejected_non_title = self.stats.rejected_non_title,
+                            "title memory by address: converged with 0 missing title pages (GPU-only BVH mode; set VICTORY_BVH_RAW_WRITEBACK=1 to opt into CPU writeback)"
+                        );
+                    }
+                } else if !self.writeback_live
                     && self.clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES
                     && auto_quarantine_enabled()
                 {
@@ -682,13 +778,17 @@ impl Memory {
                     self.resync_pending = true;
                     tracing::info!(
                         copies = self.copies.len(),
+                        limit,
                         clean_frames = self.clean_frames,
-                        "title memory by address: converged with 0 missing title pages; auto-quarantine released for full writeback (resyncing copies from clean title memory)"
+                        "title memory by address: converged with 0 missing title pages; auto-quarantine released for opted-in CPU writeback (resyncing copies from clean title memory)"
                     );
                 }
             }
             WRITEBACK_READY.store(
-                !self.commit_low && self.clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES,
+                raw_writeback_enabled()
+                    && !self.commit_low
+                    && !at_capacity
+                    && self.clean_frames >= AUTO_QUARANTINE_CLEAN_FRAMES,
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
@@ -720,10 +820,10 @@ impl Memory {
     /// loose title memory pre-maps its bounded extent (`plan_premap_cells`).
     fn name(&mut self, address: u64) {
         if crate::shadow::extent(address).is_some() {
-            let _ = self.map(address, false, MapSource::Root);
+            let _ = self.map(address, TrackedScope::AnyCommitted, MapSource::Root);
             return;
         }
-        let _ = self.map(address, false, MapSource::Root);
+        let _ = self.map(address, TrackedScope::AnyCommitted, MapSource::Root);
         if self.copies.len() >= max_copies() || self.commit_low {
             return;
         }
@@ -734,17 +834,18 @@ impl Memory {
                 break;
             }
             if cell != addr_cell {
-                let _ = self.map(cell, false, MapSource::Root);
+                let _ = self.map(cell, TrackedScope::AnyCommitted, MapSource::Root);
             }
         }
     }
 
     /// Speculative address extracted from root constants: only mapped if it
-    /// falls inside registered title memory, and limited to the single
-    /// containing buffer or 4 MiB cell so false-positive constants cannot
-    /// inflate RAM/commit usage.
+    /// falls inside a registered D3D12 buffer or committed XMem allocation
+    /// (excluding broad virtual reservations so false-positive constants never
+    /// burn copy slots; genuine shader reads inside reservations are mapped on
+    /// demand by [`Self::take_faults`]).
     fn name_speculative(&mut self, address: u64) {
-        let _ = self.map(address, true, MapSource::Constant);
+        let _ = self.map(address, TrackedScope::StrictAllocation, MapSource::Constant);
     }
 }
 
@@ -752,8 +853,9 @@ impl Memory {
 /// root arguments name gets its copies (`addresses`: its root views;
 /// `constants`: its root constants, see the module), every numbered copy
 /// has its view in `heap`'s run and is brought up to date when `list` is
-/// submitted (and, with `writes`, copied back after). None if the host
-/// cannot hold it; the draw is then dropped.
+/// submitted (and, with opted-in `VICTORY_BVH_RAW_WRITEBACK=1` + `writes`,
+/// copied back after). None if the host cannot hold it; the draw is then
+/// dropped.
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
@@ -776,13 +878,7 @@ pub(crate) fn ready(
         m.take_faults(had_prev_frame);
     }
     let numbered = m.copies.len();
-    let effective_writes = allow_raw_memory_writeback(
-        writes,
-        m.clean_frames,
-        m.commit_low,
-        auto_quarantine_enabled(),
-    );
-    let resync_now = m.resync_pending && (effective_writes || is_builder);
+    let resync_now = m.resync_pending && (writes || is_builder) && raw_writeback_enabled();
     if resync_now {
         m.resync_pending = false;
     }
@@ -802,7 +898,7 @@ pub(crate) fn ready(
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units. A constant that only looks like one names
-    // memory nothing reads; one that is not registered title memory is refused.
+    // memory nothing reads; one outside registered allocations is refused.
     for (i, &c) in constants.iter().enumerate() {
         if let Some(&high) = constants.get(i + 1)
             && (1..=0xFF).contains(&high)
@@ -822,12 +918,20 @@ pub(crate) fn ready(
             }
         }
     }
+    let effective_writes = allow_raw_memory_writeback(
+        writes,
+        m.clean_frames,
+        m.commit_low,
+        m.copies.len() >= max_copies(),
+        auto_quarantine_enabled(),
+        raw_writeback_enabled(),
+    );
     let key = std::ptr::from_ref(heap) as usize;
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
+            let base = heap.dynamic(MAX_COPIES_LIMIT + 1)?;
             heap.null_raw_uav_at(base);
             (base, 0)
         }
@@ -976,8 +1080,10 @@ mod tests {
     fn commit_headroom_guard_respects_floor_and_zero_disable() {
         let floor = DEFAULT_COMMIT_FLOOR_MIB * MIB;
         assert_eq!(DEFAULT_PREMAP_MIB, 8);
-        assert_eq!(DEFAULT_MAX_COPIES, 960);
+        assert_eq!(MAX_COPIES_LIMIT, 2047);
+        assert_eq!(DEFAULT_MAX_COPIES, 1536);
         assert_eq!(DEFAULT_COMMIT_FLOOR_MIB, 256);
+        const { assert!(!DEFAULT_RAW_WRITEBACK) };
         assert!(has_commit_headroom(floor, floor));
         assert!(has_commit_headroom(552 * MIB, floor));
         assert!(!has_commit_headroom(floor - 1, floor));
@@ -998,28 +1104,68 @@ mod tests {
         assert!(should_bulk_refresh(false, true, true, false));
         assert!(should_bulk_refresh(false, false, false, false));
 
-        // Auto-quarantine holds writeback until AUTO_QUARANTINE_CLEAN_FRAMES clean frames
-        // with healthy commit headroom; disabling auto-quarantine allows immediately.
-        assert!(!allow_raw_memory_writeback(true, 0, false, true));
-        assert!(!allow_raw_memory_writeback(true, 1, false, true));
+        // Default GPU-only BVH mode (`raw_writeback_opt_in = false`) never
+        // copies raw-memory BVH writes back to CPU title memory.
+        assert!(!allow_raw_memory_writeback(
+            true,
+            AUTO_QUARANTINE_CLEAN_FRAMES,
+            false,
+            false,
+            true,
+            false,
+        ));
+        assert!(!allow_raw_memory_writeback(
+            true,
+            AUTO_QUARANTINE_CLEAN_FRAMES,
+            false,
+            false,
+            false,
+            false,
+        ));
+
+        // Opt-in writeback (`VICTORY_BVH_RAW_WRITEBACK=1`) waits for clean
+        // frames, healthy commit headroom, AND spare copy-table capacity.
+        assert!(!allow_raw_memory_writeback(true, 0, false, false, true, true));
+        assert!(!allow_raw_memory_writeback(true, 1, false, false, true, true));
         assert!(allow_raw_memory_writeback(
             true,
             AUTO_QUARANTINE_CLEAN_FRAMES,
             false,
-            true
+            false,
+            true,
+            true,
         ));
         assert!(!allow_raw_memory_writeback(
             true,
             AUTO_QUARANTINE_CLEAN_FRAMES,
             true,
-            true
+            false,
+            true,
+            true,
+        ));
+        assert!(!allow_raw_memory_writeback(
+            true,
+            AUTO_QUARANTINE_CLEAN_FRAMES,
+            false,
+            true,
+            true,
+            true,
         ));
         assert!(!allow_raw_memory_writeback(
             false,
             AUTO_QUARANTINE_CLEAN_FRAMES,
             false,
-            true
+            false,
+            true,
+            true,
         ));
-        assert!(allow_raw_memory_writeback(true, 0, true, false));
+        assert!(allow_raw_memory_writeback(true, 0, true, true, false, true));
+
+        // Speculative root constants require strict allocation extents (rejecting
+        // broad reservations), while GPU fault readbacks accept reservations too.
+        assert!(!allow_tracked_mapping(true, false, true));
+        assert!(allow_tracked_mapping(true, true, true));
+        assert!(allow_tracked_mapping(false, false, true));
+        assert!(!allow_tracked_mapping(false, false, false));
     }
 }

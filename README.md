@@ -275,13 +275,24 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
   numbered copy upon auto-quarantine graduation (purging stale warmup GPU writes that previously
   caused a `390,177 changed runs` spike); (3) `Atom::Opaque(Value, Option<Value>)`, constant
   64-bit folding for split `s_mov_b32 exec_lo/hi`, and `Fields::Flat` in `writes_uavs` eliminate
-  opaque-mask drops (`0 on opaque masks` across 52/52 BVH shaders).
+  opaque-mask drops (`0 on opaque masks` across 52/52 BVH shaders). Live Round 6 verified **zero
+  stretched spikes**, **zero colored/black dots**, and major gameplay lighting/texture gains across
+  5 min 47 s of GPU-to-GPU execution, while diagnosing three remaining bottlenecks fixed in Round 7:
+  (a) made **GPU-only BVH execution the default** (`DEFAULT_RAW_WRITEBACK = false`, opt-in via
+  `VICTORY_BVH_RAW_WRITEBACK=1` gated by `!at_capacity`), eliminating the `3,189 ms` resync freeze,
+  `1,165.2 MB/frame` loose-window CPU compare, and delayed-relay `+Inf` (`0x7f8000007f800000`) crash
+  4.2 s after auto-quarantine graduation; (b) raised `MAX_COPIES_LIMIT` (`1023 -> 2047`) and
+  `DEFAULT_MAX_COPIES` (`960 -> 1536`) while restricting speculative root constants to strict
+  `allocation_extent` (`allow_tracked_mapping`) so broad reservations never burn copy slots; (c)
+  restored `VICTORY_CARD_BUFFERS_MB=1280` (keeping `VICTORY_CARD_WINDOWS_MB=512`) in local
+  launchers to stop `466 MB` of large title buffers from spilling to PC RAM (`421–1,208 ms`
+  copy-back and initial-cutscene texture upload starvation).
 - **Added 21 Phase 5 tests (7 in `victory-shader` incl. 4 hardware RTX 4070 GPU tests, 8 in
   `victory-gpu` + 6 integration tests in `tests/phase5_ray_tracing.rs`; workspace total: 656
   passed, 0 failed, 12 ignored)** and documented architecture, live benchmarks, and switches in
-  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 6 live RTX 4070 Full Mode
-  post-resync stability, spike elimination, and interior/exterior RT lighting remain pending user
-  re-run.]`
+  `plans/documentacao/ray-tracing-e-iluminacao.md`. `[INCERTEZA: Round 7 live RTX 4070 Full Mode
+  frame-time recovery, initial-cutscene texture loading, and sustained movement stability remain
+  pending user re-run.]`
 
 ### Newest (2026-11-25, night UTC)
 
