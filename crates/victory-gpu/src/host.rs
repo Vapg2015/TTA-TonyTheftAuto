@@ -18,6 +18,13 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod panel;
+#[cfg(windows)]
+pub mod menu;
+#[cfg(windows)]
+mod font;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -38,6 +45,15 @@ const RTV_RING: u32 = 1024;
 
 /// Whether the host device has GPU upload heaps (asked when it is made).
 static GPU_UPLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Frames per second * 10, for the frame-rate line at the top of the picture.
+pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the F1 settings menu is currently open (read by the input module).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Incremented when the mouse/keyboard bindings file is changed (read by the input module).
+pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
@@ -8330,7 +8346,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -8354,6 +8370,11 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// The stats panel (F3) - diagnostics only.
+    #[cfg(feature = "diagnostics")]
+    panel: crate::host::panel::Panel,
+    /// The settings menu (F1).
+    menu: crate::host::menu::Menu,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -8807,6 +8828,13 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            // The stats panel (F3) and settings menu (F1), updated and drawn.
+            #[cfg(feature = "diagnostics")]
+            p.panel.frame(true);
+            p.menu.frame();
+            #[cfg(feature = "diagnostics")]
+            p.panel.draw(self, list, &back, (width, height), format);
+            p.menu.draw(self, list, &back, (width, height), format);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
@@ -8859,6 +8887,9 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                #[cfg(feature = "diagnostics")]
+                panel: crate::host::panel::Panel::new(),
+                menu: crate::host::menu::Menu::new(),
             })
         }
     }

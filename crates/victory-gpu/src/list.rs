@@ -182,6 +182,28 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Work recorded into a host list in place of a console call.
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+/// Runs `work` at this place of title list `this`: now, or, with
+/// `VICTORY_THIN=1`, when the list's calls are translated (in their order).
+/// False if the list records nowhere.
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // For now, just run it directly if we have a host list.
+    // The thin path (VICTORY_THIN=1) would queue it for later.
+    if let Some(host) = host_list(this) {
+        work(host);
+        true
+    } else {
+        false
+    }
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
@@ -913,9 +935,9 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
 }
 
 #[cfg(windows)]
-const COPY_DEST: u32 = 0x400;
+pub(crate) const COPY_DEST: u32 = 0x400;
 #[cfg(windows)]
-const COPY_SOURCE: u32 = 0x800;
+pub(crate) const COPY_SOURCE: u32 = 0x800;
 
 /// `len` bytes at `offset` of a title buffer, if they are inside it.
 #[cfg(windows)]
@@ -1847,6 +1869,7 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DRAWS_EVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -1935,6 +1958,13 @@ extern "system" fn dispatch(_: This) {
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Total draws (any kind, mesh and indirect included) recorded since the start.
+static DRAWS_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total draws (any kind, mesh and indirect included) recorded since the start.
+pub(crate) fn draws_ever() -> u64 {
+    DRAWS_EVER.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Draws (any kind, mesh and indirect included) and compute dispatches
 /// recorded since the last call.

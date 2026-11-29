@@ -46,6 +46,12 @@ pub mod framelog;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod streamline;
+#[cfg(windows)]
+mod save_share;
+#[cfg(windows)]
+mod external;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
@@ -92,6 +98,7 @@ pub use draw::{MAX_GATHER_CUTS, should_cut_for_gather, texture_stage_budget};
 #[cfg(windows)]
 pub use host::{
     can_bury, card_hash_dispatch_groups, on_failure, partition_quarantine_batches, vram_idle_ms,
+    SETTINGS_MENU_OPEN, MNK_BINDINGS_CHANGED,
 };
 #[cfg(windows)]
 pub use indirect::compute_dispatch_x_chunks;
@@ -114,3 +121,23 @@ pub use watch::{
     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_written,
     writing as kernel_will_write,
 };
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use host::panel::Panel;
+#[cfg(windows)]
+pub use host::menu::Menu;
+#[cfg(windows)]
+pub use streamline::{
+    init as streamline_init, notice as streamline_notice, notice_at_start as streamline_notice_at_start,
+    serving as streamline_serving, upscaling as streamline_upscaling,
+    upscale as streamline_upscale, upscaler_destroyed as streamline_upscaler_destroyed,
+    adapter_name as streamline_adapter_name, dlss_framegen_card as streamline_dlss_framegen_card,
+    highest_shader_model as streamline_highest_shader_model,
+    d3d12_core_path as streamline_d3d12_core_path, load_mod as streamline_load_mod,
+    SHADER_MODEL_NEEDED as STREAMLINE_SHADER_MODEL_NEEDED,
+    Available as StreamlineAvailable, Asked as StreamlineAsked, Upscale as StreamlineUpscale, Taken as StreamlineTaken,
+    framegen_live as streamline_framegen_live, set_framegen as streamline_set_framegen,
+    shown_per_frame as streamline_shown_per_frame,
+};
+// Internal functions (not re-exported): device_made, swap_chain_factory, swap_chain_made,
+// present_hooked, present_begins, fresh_inputs, submitted, hudless_wanted,
+// before_target_draw, hudless_submitted, hudless_for, Planes, Presenting
