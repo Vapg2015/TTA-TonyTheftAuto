@@ -1,7 +1,7 @@
 # Descrição Técnica e Estado Atual do Projeto (`TTA-TonyTheftAuto` / `VIctory Fork`)
 
-> **Última atualização:** 2026-11-26  
-> **Base de código analisada:** Commit `740e911` + Fase 5 (Ray Tracing End-to-End em `wave32`: 52/52 BVH Builder, 64/64 Traversal e Pré-Mapeamento Limitado em `memory.rs`)  
+> **Última atualização:** 2026-12-12  
+> **Base de código analisada:** Commit `5f7a034` (Fases 0–5 + Fundação Fase A `916b118` + Blueprint Mestre aprovado em `plans/arquitetura-e-modelagem.md`)  
 > **Propósito deste documento:** Servir como base de conhecimento técnico permanente para todas as sessões futuras de engenharia de porting, otimização e correção de bugs.
 
 ---
@@ -235,56 +235,33 @@ Todas as intervenções neste projeto seguem obrigatoriamente:
 
 ---
 
-## 9. Plano de Paridade com Fork NVIDIA (TTA-Tony-Theft-Auto-NVIDIA)
+## 9. Master Architecture, NVIDIA Ada Suite & Native Launcher Blueprint (Approved 2026-12-12)
 
-> **Documento completo:** [`plans/plano-iguala-ao-nvidia-fork.md`](plans/plano-iguala-ao-nvidia-fork.md)
+> **Master Blueprint:** [`plans/arquitetura-e-modelagem.md`](plans/arquitetura-e-modelagem.md)
 
-### 9.1. Resumo Comparativo
+### 9.1. Approved Final Targets (`Intel i7-12700KF` + `RTX 4070 12 GB` + `32 GB RAM` + `1 TB NVMe`)
 
-| Aspecto | Este Fork (VIctory + Phases 0-5) | Fork NVIDIA (foxhound + patches) |
-|---------|----------------------------------|----------------------------------|
-| **Base** | VIctory upstream | foxhound (readmet3xt-lab/foxhound @ 02fc18a) |
-| **FPS Mundo (render)** | 8-10 FPS | 26-30 FPS |
-| **Frame Generation** | Não | 2x-6x (DLSS FG + FSR 3) |
-| **Ray Tracing** | Completo (52/52 BVH + 64/64 traversal) - opt-in, `[INCERTEZA]` validação ao vivo | **Desligado default** - Light Estimate (VICTORY_AMBIENT) |
-| **UI** | Apenas env vars | F1 Menu + F3 Stats Panel |
-| **Launcher** | `cargo run` manual | `victory play` + PowerShell scripts |
-| **DLSS/Streamline** | Não | Completo (SR + FG 2x-6x) |
-| **Mouse/Teclado** | Parcial (stand-in pad) | Completo (bindings.ini) |
-| **Windows 10** | Não testado | D3D12 Agility SDK auto-fetch |
+| Dimension | Approved Target & Contract |
+| :--- | :--- |
+| **Console Profile** | **Xbox Series X** (`ConsoleModel::SeriesX`, default) |
+| **Native Base Framerate (FG Off)** | **>= 30 FPS rendered (`<= 33.3 ms/frame`)** with **Full `wave32` Ray Tracing** (`52/52` `XboxBvhBuilder` + `64/64` `image_bvh*`) and **DLSS Quality (`66.7%` internal scale)** |
+| **Displayed Framerate (FG On)** | **60 FPS displayed (`<= 16.6 ms`)** via **DLSS 3 Frame Generation 2x (`sl.dlss_g`)** + **NVIDIA Reflex Low Latency Boost (`sl.reflex` + `sl.pcl`)** |
+| **Upscaling & Ray Denoising** | **DLSS 3.5 Ray Reconstruction (`sl.dlss_d`)** primary in `RayReconstructionAuto` mode, with `120`-frame hysteretic fallback to **DLSS-SR Transformer (Presets K/J) & DLAA** + `slFreeResources` inactive-weight VRAM eviction |
+| **Complete NVIDIA Ada Suite** | `sl.dlss_d`, `sl.dlss` (Transformer K/J + DLAA), `sl.dlss_g` (2x), `sl.reflex` + `sl.pcl`, `sl.nis`, `sl.deepdvc`, `sl.nrd`, HDR10/scRGB swapchain, and D3D12 `GPU_UPLOAD` heaps (Resizable BAR) |
+| **Immutable Game Directory** | `<USER_GAME_DIR>` (`G:\`) is **100% read-only**, enforced statically and at runtime via `victory_core::ensure_outside_repo` and `victory_core::ensure_outside_game_dir` |
+| **Desktop Launcher & Save Manager** | Lightweight zero-extra-crate native **Win32 + Direct2D 1.1 + DirectWrite + Win11 DWM Dark Mica** GUI (`apps/victory/src/launcher/`, `< 15 MB` RAM, detaches completely on launch) + BLAKE3 transactional save relocation/migration/backup manager (`victory-core::saves`) |
+| **Memory & Stability Ceilings** | **VRAM <= 10.2 GB**, **Host RAM <= 28.0 GB**, **0 `DXGI_ERROR_DEVICE_REMOVED`** over 30+ minute gameplay sessions |
 
-### 9.2. Fases do Plano de Paridade
+### 9.2. Sequential `/feature` Roadmap (`01`..`08`)
 
-| Fase | Descrição | Prioridade | Esforço Estimado |
-|------|-----------|------------|------------------|
-| **A** | Fundação: Merge foxhound + F1 Menu + Launcher + Fetchers + MNK | Crítica | 2-3 sem |
-| **B** | Otimizações NVIDIA: Descriptor heap, Texture pool, Submit machinery, Light estimate, Frame Gen | Crítica | 2-3 sem |
-| **C** | Integração Phase 0-5: Preservar ganhos estabilidade/streaming/GPU | Alta | 1-2 sem |
-| **D** | Validação Hardware i7-12700KF + RTX 4070: ≥20 FPS render, 0 device loss | Crítica | 1-2 sem |
-| **E** | Polish: Docs, Scripts, Cleanup, CI/CD, Release | Média | 1 sem |
-
-### 9.3. Decisões Arquiteturais Chave
-
-1. **Light Estimate > Ray Tracing Completo (Default):** Fork NVIDIA atinge 30 FPS com `VICTORY_AMBIENT=0.8`; RT completo está lento e com artefatos. `VICTORY_BVH_BUILDER=0` default, RT opt-in via `VICTORY_BVH_BUILDER=1`.
-
-2. **Base foxhound + NVIDIA Patches > Victory Upstream:** foxhound roda 2x mais rápido, já tem DLSS/FG/Menu/Launcher. Merge foxhound @ 02fc18a + patches NVIDIA + preservar Phase 0-5 stability fixes.
-
-3. **Phase 5 RT como Opt-in Experimental:** 52/52 BVH + 64/64 traversal validados offline, mas `[INCERTEZA]` validação ao vivo pendente. Manter código, default OFF.
-
-4. **i7-12700KF Thread Affinity (Phase 2) Mantido:** Validado ao vivo: 0% slow-core leakage, 4 workers em 4 E-cores. Manter `VICTORY_SLOW_CORES_MIN=4`, `VICTORY_DISK_CORES=slow`, `VICTORY_DISK_WORKERS=4`.
-
-### 9.4. Métricas de Sucesso para Fase D (Validação)
-
-| Métrica | Meta Mínima | Meta Fork NVIDIA |
-|---------|-------------|------------------|
-| FPS Primeiras Salas (render) | **≥20** | 26-30 |
-| FPS Cutscene | **≥15** | - |
-| Frame Generation | **2x** (DLSS FG) | 2x-6x |
-| Device Losses | 0 | 0 |
-| VRAM Usage | <10.2 GB | <10.2 GB |
-| RAM Usage | <28 GB | <28 GB |
-| Shadow/Indirect Light | Light estimate (não preto) | Light estimate |
-| Estabilidade Sessão Longa | 20+ min | 30+ min |
+1. `01-fix-phase-a-and-immutable-profile`: Fix the 36 `victory-gpu` compile errors from `916b118`, implement `ensure_outside_game_dir` + `VictoryProfile` (`%LOCALAPPDATA%\victory\profile.toml`), and remove any `game_dir` / repo write paths from `host/menu.rs` and `save_share.rs`.
+2. `02-cpu-thin-submit-heap-and-alderlake-wait`: Implement `queue/behind.rs` (`ThinSubmitLane`, `VICTORY_THIN=1`), NVIDIA bindless descriptor-heap slot pool & in-place sync, `VICTORY_TEXTURE_POOL`, `VICTORY_WC_NO_BACK`, `VICTORY_SOFT_VIEWS`, and Intel Alder Lake `TPAUSE`/`WaitOnAddress` `monitorx`/`mwaitx` fast-path (`<= 22.0 ms` CPU submit).
+3. `03-hle-fidelityfx-and-gbuffer-capture`: Read-only PE inspection + `victory_hle::modules::fidelityfx` (`ffxDispatch` & Series X render-scale hook) + G-Buffer (`NormalRoughness`, `Albedo`, `HitDistance`) and HUD-less color capture with `KeptResource` retention.
+4. `04-nvidia-streamline-ada-full-suite`: Signed SDK auto-fetcher (`WinVerifyTrust` + SHA-256 into `%LOCALAPPDATA%\victory\sdk`) and full Streamline Ada integration (`sl.dlss_d`, `sl.dlss`, `sl.dlss_g`, `sl.reflex`/`sl.pcl`, `sl.nis`, `sl.deepdvc`, `sl.nrd`, HDR10/scRGB).
+5. `05-raytracing-wave32-bvh-and-rebar-30fps`: ReBAR `512 MB` GPU-Upload windows + `1,280 MB` card buffers, hoisted 64 KiB page-directory lookups in `Lower::memory` for `image_bvh*` loops, Ada SM 8.9 DXIL `bvh64` optimization, `VICTORY_SHADER_OPT=127` (`WIDE`), and live Phase 5 Round 9 verification (`>= 30 FPS` native with Full RT).
+6. `06-transactional-saves-and-mnk-input`: Transactional BLAKE3 save relocation/migration/archive manager (`victory-core::saves` + `Z:\` hot-rebind) and complete Mouse & Keyboard (`VICTORY_MNK=1`, external `bindings.ini`).
+7. `07-modern-direct2d-desktop-launcher`: Native Win32 + Direct2D 1.1 + DirectWrite + DWM Dark Mica Desktop Launcher (`victory launcher` / default no-arg entrypoint) synchronized 1:1 with in-game F1 Menu & F3 Stats Panel.
+8. `08-live-60fps-certification-and-defaults`: 30+ minute hardware certification on `i7-12700KF + RTX 4070 12 GB` (`>= 30 FPS` native / `60 FPS` FG 2x, 0 bytes modified in `<USER_GAME_DIR>`, 0 device losses).
 
 ---
 
@@ -298,4 +275,6 @@ Todas as intervenções neste projeto seguem obrigatoriamente:
 | Phase 3 — Streaming Stutter Elimination (`xmem`) | `Verified` | `crates/victory-hle/src/modules/{xmem.rs,d3d12x.rs}`, `crates/victory-gpu/src/{inplace.rs,resource.rs}`, `tests/phase3_streaming_and_xmem.rs` | `plans/documentacao/otimizacao-streaming-xmem.md` |
 | Phase 4 — GPU Shaders & Indirect Gather | `Verified` | `crates/victory-gpu/src/{shadow.rs,indirect.rs}`, `tests/phase4_gpu_opt.rs` | `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md` |
 | Phase 5 — End-to-End `wave32` Ray Tracing | `Partially verified` (`[INCERTEZA]` live Round 9) | `crates/victory-shader/src/{emit/uniform.rs,structure.rs}`, `crates/victory-gpu/src/{memory.rs,shadow.rs,descriptor/host.rs}`, `tests/phase5_ray_tracing.rs` | `plans/documentacao/ray-tracing-e-iluminacao.md` |
+| Phase A — Streamline & F1/F3 UI Foundation | `In Progress` (`36` compile errors in `916b118`, scheduled in `01`) | `crates/victory-gpu/src/{streamline.rs,host/menu.rs,host/panel.rs}` | `plans/arquitetura-e-modelagem.md` |
+| Master Completion Blueprint (`01`..`08`: Series X >=30/60 FPS, Full RT, Ada Suite & Native Launcher) | `Approved` | `plans/arquitetura-e-modelagem.md`, `apps/victory/`, `crates/victory-{core,loader,hle,gpu,shader}/` | `plans/arquitetura-e-modelagem.md` |
 
