@@ -1010,6 +1010,43 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 Every build appends crashes and host GPU failures to `crashes.log` in the
 title's data folder.
 
+## Project Structure
+
+```text
+├── .agents/
+│   └── skills/             # Linked Antigravity skills (/plan-project, /feature, /bugfix)
+├── apps/
+│   └── victory/            # Main CLI (inspect, census, lib-exports, shader-info, translate, run, config)
+├── crates/
+│   ├── victory-core/       # Config, ensure_outside_repo, tracing setup
+│   ├── victory-pe/         # Read-only PE32+ (x86-64) & import library parser
+│   ├── victory-loader/     # PE-to-DLL patching, TLS redirect, Zen 2 VEH emulation
+│   ├── victory-hle/        # Xbox Series X|S system APIs (xmem, dstorage, d3d12x, audio, input, files)
+│   ├── victory-gpu/        # D3D12.X -> D3D12 Host backend, memory guards, multi-queue retire, texback
+│   ├── victory-shader/     # AMD GFX10 -> DXIL SM 6.6 recompiler, structurizer, BVH ray emulation
+│   ├── victory-formats/    # Console tiled texture formats, BCPack & XMA2 decoders
+│   ├── victory-pipeline/   # Converter trait & BLAKE3 content-addressed cache
+│   └── victory-game/       # Title-specific container formats (SGD5) & build detection
+├── tests/                  # Workspace integration tests & standalone hle-probe fixture
+├── xtask/                  # Asset-policy verifier (cargo xtask policy) & Git hook installer
+├── GEMINI.md               # Project-scoped AI engineering rules
+├── plans/
+│   ├── documentacao/       # Feature specifications & _template.md
+│   └── plano-implementacao-blindagem-seguranca.md
+├── description.md          # Architecture overview & Modules/Features registry
+└── CHEATSHEET.md           # Quick Antigravity token-saver routine
+```
+
+## Implemented Features
+
+<!-- /feature appends single-line feature summaries here -->
+- **Phase 0 — Baseline, CI & Root Test Suite:** Integrated workspace `/tests`, fixed WARP indirect budget race, enforced 512 KiB `xtask policy` diagnostics cap, and cleared `victory-gpu` Clippy warnings (`plans/documentacao/fase0-baseline-e-suite-de-testes.md`).
+- **Phase 1 — GPU Lifetime Stability & 12 GB VRAM Management:** Multi-queue safe `retire`/`bury` watermarks, `KeptResource` `Arc<HostTexture>` retention, `texback` hardening, and parallel WARP teardown fix (`plans/documentacao/estabilidade-vram-e-retire.md`).
+- **Phase 2 — Submit Thread, Absent Cache & i7-12700KF Threading:** Event-driven `VICTORY_ABSENT_ONCE` cache (100% live hit rate), opt-in per-64 KiB `VICTORY_SELECTIVE_BACK`, and 8P+4E hybrid core affinity (`plans/documentacao/otimizacao-submit-thread-e-copyback.md`).
+- **Phase 3 — Streaming Stutter Elimination:** O(1) shared-page alias sets, persistent DirectStorage section views, batched `CopyPageMappingsBatchX`, and texture budget smoothing (`plans/documentacao/otimizacao-streaming-xmem.md`).
+- **Phase 4 — GPU Shaders & Multi-Segment Indirect Gather:** `CARD_COMPARE_WIDE` 64-thread compute compare, multi-segment `VICTORY_INDIRECT_GATHER`, and descriptor slot fixes (`plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`).
+- **Phase 5 — End-to-End `wave32` Ray Tracing:** 52/52 `XboxBvhBuilder.dll` and 64/64 `image_bvh*` shaders translated/validated on RTX 4070, bounded pre-mapping, GPU-only BVH default, post-quarantine rehash, and `CopySlotPool` window recycling (`plans/documentacao/ray-tracing-e-iluminacao.md`).
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

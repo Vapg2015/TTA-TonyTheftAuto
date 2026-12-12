@@ -285,3 +285,17 @@ Todas as intervenções neste projeto seguem obrigatoriamente:
 | RAM Usage | <28 GB | <28 GB |
 | Shadow/Indirect Light | Light estimate (não preto) | Light estimate |
 | Estabilidade Sessão Longa | 20+ min | 30+ min |
+
+---
+
+## Modules & Features Registry
+
+| Module / Feature | Status | Key Paths | Spec |
+| :--- | :--- | :--- | :--- |
+| Phase 0 — Baseline, CI & Root Test Suite | `Verified` | `tests/`, `crates/victory-gpu/src/indirect.rs`, `xtask/src/policy.rs` | `plans/documentacao/fase0-baseline-e-suite-de-testes.md` |
+| Phase 1 — GPU Lifetime Stability & 12 GB VRAM | `Verified` | `crates/victory-gpu/src/{host.rs,queue2.rs,tiles.rs,shadow.rs,texback.rs}`, `tests/phase1_gpu_stability.rs` | `plans/documentacao/estabilidade-vram-e-retire.md` |
+| Phase 2 — Submit Thread, Absent Cache & i7-12700KF Affinity | `Verified` | `crates/victory-gpu/src/{watch.rs,backreads.rs,spread.rs}`, `crates/victory-hle/src/modules/{xmem.rs,dstorage.rs}`, `tests/phase2_submit_and_threads.rs` | `plans/documentacao/otimizacao-submit-thread-e-copyback.md` |
+| Phase 3 — Streaming Stutter Elimination (`xmem`) | `Verified` | `crates/victory-hle/src/modules/{xmem.rs,d3d12x.rs}`, `crates/victory-gpu/src/{inplace.rs,resource.rs}`, `tests/phase3_streaming_and_xmem.rs` | `plans/documentacao/otimizacao-streaming-xmem.md` |
+| Phase 4 — GPU Shaders & Indirect Gather | `Verified` | `crates/victory-gpu/src/{shadow.rs,indirect.rs}`, `tests/phase4_gpu_opt.rs` | `plans/documentacao/otimizacao-gpu-shaders-e-indirect.md` |
+| Phase 5 — End-to-End `wave32` Ray Tracing | `Partially verified` (`[INCERTEZA]` live Round 9) | `crates/victory-shader/src/{emit/uniform.rs,structure.rs}`, `crates/victory-gpu/src/{memory.rs,shadow.rs,descriptor/host.rs}`, `tests/phase5_ray_tracing.rs` | `plans/documentacao/ray-tracing-e-iluminacao.md` |
+
