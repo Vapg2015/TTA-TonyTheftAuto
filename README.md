@@ -1047,6 +1047,7 @@ title's data folder.
 - **Phase 4 — GPU Shaders & Multi-Segment Indirect Gather:** `CARD_COMPARE_WIDE` 64-thread compute compare, multi-segment `VICTORY_INDIRECT_GATHER`, and descriptor slot fixes (`plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`).
 - **Phase 5 — End-to-End `wave32` Ray Tracing:** 52/52 `XboxBvhBuilder.dll` and 64/64 `image_bvh*` shaders translated/validated on RTX 4070, bounded pre-mapping, GPU-only BVH default, post-quarantine rehash, and `CopySlotPool` window recycling (`plans/documentacao/ray-tracing-e-iluminacao.md`).
 - **Task 01 — Phase A Fixes & Immutable Profile:** Resolved all 52 `victory-gpu` compile errors and `queue::worker` / `Presenter::draw` regressions from `916b118`, implemented `ensure_outside_game_dir` + `VictoryProfile` (`%LOCALAPPDATA%\victory\profile.toml`), and sanitized `host/menu.rs` and `save_share.rs` against `game_dir` writes (`plans/documentacao/01-fix-phase-a-and-immutable-profile.md`).
+- **Task 02 — Thin Submit Lane, Heap Switches & Alder Lake Wait:** Added `ThinSubmitLane` (`queue/behind.rs`, `VICTORY_THIN=1`), `VICTORY_SYNC_IN_PLACE=1`, `VICTORY_TEXTURE_POOL=1`, `VICTORY_WC_NO_BACK=1`, `VICTORY_SOFT_VIEWS=copies`, and Alder Lake `TPAUSE`/`WaitOnAddress` `monitorx`/`mwaitx` wait acceleration in `victory-loader::console_insn` (`plans/documentacao/02-cpu-thin-submit-heap-and-alderlake-wait.md`).
 
 ## License
 

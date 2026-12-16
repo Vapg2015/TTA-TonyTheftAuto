@@ -1904,6 +1904,9 @@ impl HostHeap {
         let print = record_print(record) | 1;
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            if sync_in_place() && copied.is_empty() && record[..n].iter().all(|&b| b == 0) {
+                return false;
+            }
             if copied.is_empty() {
                 copied.resize(self.count as usize, 0);
             }
@@ -2325,6 +2328,24 @@ type Kept = Option<KeptResource>;
 fn sync_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_TABLES").is_some_and(|v| v == "1"))
+}
+
+/// Returns `true` when an env value enables in-place descriptor heap sync (`"1"`).
+pub fn is_sync_in_place_value(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Whether NVIDIA bindless in-place descriptor heap sync is enabled
+/// (`VICTORY_SYNC_IN_PLACE=1`).
+pub fn sync_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = is_sync_in_place_value(std::env::var_os("VICTORY_SYNC_IN_PLACE").as_deref());
+        if on {
+            tracing::info!("descriptor heap in-place sync enabled (VICTORY_SYNC_IN_PLACE=1)");
+        }
+        on
+    })
 }
 
 /// Since the last frame line: slots on changed heap pages that

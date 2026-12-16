@@ -90,9 +90,12 @@ mod texback;
 
 #[cfg(windows)]
 pub use backreads::{
-    BackObservation, BackPolicy, PageTransition, SelectiveDecision, SelectivePageMap,
+    BackObservation, BackPolicy, DEFAULT_WC_NO_BACK_MIN_KB, PageTransition, SelectiveDecision,
+    SelectivePageMap, should_skip_wc_copy_back, wc_no_back_enabled, wc_no_back_min_bytes,
 };
+pub use descriptor::host::{is_sync_in_place_value, sync_in_place};
 pub use device::unknown_pipeline_calls;
+pub use queue::behind::{ThinLaneStats, ThinSubmitLane, thin_enabled};
 #[cfg(windows)]
 pub use draw::{MAX_GATHER_CUTS, should_cut_for_gather, texture_stage_budget};
 #[cfg(windows)]
@@ -103,7 +106,10 @@ pub use host::{
 #[cfg(windows)]
 pub use indirect::compute_dispatch_x_chunks;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
+pub use inplace::{
+    is_soft_views_copies, soft_views_copies, title_memory_freeing, title_memory_section,
+    title_memory_view,
+};
 #[cfg(windows)]
 pub use memory::{
     AUTO_QUARANTINE_CLEAN_FRAMES, CopySlotPool, DEFAULT_COMMIT_FLOOR_MIB, DEFAULT_MAX_COPIES,
@@ -115,6 +121,8 @@ pub use memory::{
 };
 #[cfg(windows)]
 pub use pipeline::code_stores_raw_memory;
+#[cfg(windows)]
+pub use texture::{is_texture_pool_value, texture_pool_enabled};
 #[cfg(windows)]
 pub use watch::{
     ABSENT_EVENT_ONLY, absent_note_valid, parse_absent_ms, title_memory_committed,

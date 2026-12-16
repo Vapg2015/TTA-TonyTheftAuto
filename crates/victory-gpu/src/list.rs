@@ -127,6 +127,9 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// Deferred external work queued when `VICTORY_THIN=1` and flushed on `close`.
+    #[cfg(windows)]
+    deferred_external: std::sync::Mutex<Vec<External>>,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -194,14 +197,17 @@ pub(crate) fn external(this: This, work: External) -> bool {
     if this.is_null() {
         return false;
     }
-    // For now, just run it directly if we have a host list.
-    // The thin path (VICTORY_THIN=1) would queue it for later.
-    if let Some(host) = host_list(this) {
-        work(host);
-        true
-    } else {
-        false
+    let Some(host) = host_list(this) else {
+        return false;
+    };
+    if crate::queue::behind::thin_enabled() {
+        // SAFETY: `this` is a valid non-null `List` verified by `host_list`.
+        let queue = unsafe { &(*this.cast::<List>()).deferred_external };
+        queue.lock().unwrap_or_else(|e| e.into_inner()).push(work);
+        return true;
     }
+    work(host);
+    true
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -713,6 +719,8 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(windows)]
+        deferred_external: std::sync::Mutex::new(Vec::new()),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -744,6 +752,18 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
+        // SAFETY: `this` is a valid non-null `List` verified by `host_list`.
+        let pending = unsafe {
+            std::mem::take(
+                &mut *(*this.cast::<List>())
+                    .deferred_external
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            )
+        };
+        for work in pending {
+            work(host);
+        }
         host.close();
     }
     S_OK
@@ -770,6 +790,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.deferred_external
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     #[cfg(windows)]
     with_state(this, |host, state| {

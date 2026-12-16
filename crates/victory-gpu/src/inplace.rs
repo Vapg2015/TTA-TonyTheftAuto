@@ -63,6 +63,24 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// Returns `true` when `VICTORY_SOFT_VIEWS=copies` is set.
+pub fn is_soft_views_copies(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "copies")
+}
+
+/// Whether `VICTORY_SOFT_VIEWS=copies` is enabled (prefer copy-backed tracking
+/// over Windows section views to eliminate cut freezes).
+pub fn soft_views_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = is_soft_views_copies(std::env::var_os("VICTORY_SOFT_VIEWS").as_deref());
+        if on {
+            tracing::info!("soft views mode active: using copy-backed tracking (VICTORY_SOFT_VIEWS=copies)");
+        }
+        on
+    })
+}
+
 /// `VICTORY_INPLACE`: 0 (unset) off. 1: a window of title memory outside
 /// buffers that lies in private memory committed whole is not copied: a
 /// part of the title's allocation is opened as a host heap and the window
@@ -86,6 +104,9 @@ pub(crate) fn probe_level() -> u8 {
 /// kind was seen; [`title_memory_freeing`] is there for the runtime to
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
+    if soft_views_copies() {
+        return 0;
+    }
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }

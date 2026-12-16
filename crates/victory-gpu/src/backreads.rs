@@ -708,6 +708,45 @@ pub(crate) fn note_skipped(bytes: u64) {
     SELECTIVE_STATS[1].fetch_add(bytes, Ordering::Relaxed);
 }
 
+/// Default minimum span size (1024 KiB = 1 MiB) for `VICTORY_WC_NO_BACK=1`.
+pub const DEFAULT_WC_NO_BACK_MIN_KB: u64 = 1024;
+
+/// Pure decision helper for skipping large write-combined copy-backs.
+pub fn should_skip_wc_copy_back(enabled: bool, min_bytes: u64, span_bytes: u64) -> bool {
+    enabled && span_bytes >= min_bytes
+}
+
+/// Whether `VICTORY_WC_NO_BACK=1` is enabled.
+pub fn wc_no_back_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                min_kb = wc_no_back_min_bytes() >> 10,
+                "skipping large write-combined copy-backs (VICTORY_WC_NO_BACK=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Minimum span size in bytes for `VICTORY_WC_NO_BACK=1` (`VICTORY_WC_NO_BACK_MIN_KB`).
+pub fn wc_no_back_min_bytes() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_WC_NO_BACK_MIN_KB)
+            << 10
+    })
+}
+
+pub(crate) fn should_skip_wc_copy_back_span(span_bytes: u64) -> bool {
+    should_skip_wc_copy_back(wc_no_back_enabled(), wc_no_back_min_bytes(), span_bytes)
+}
+
 /// Whether anything is counted or observed at all.
 pub(crate) fn on() -> bool {
     setting() != 0 || selective_mode() != 0

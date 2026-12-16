@@ -125,6 +125,102 @@ fn wait_ended(begin: u64, last: u64, address: usize, wanted: u64, spins: u32) {
     }
 }
 
+/// Whether `mwaitx` Alder Lake `TPAUSE` + `WaitOnAddress` acceleration is
+/// enabled (on by default; `VICTORY_MWAITX_ACCEL=0` reverts to `spin_loop`).
+pub fn mwaitx_accel_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MWAITX_ACCEL").is_none_or(|v| v != "0"))
+}
+
+/// Returns `true` if the host x86-64 CPU advertises `WAITPKG` (`TPAUSE` / `UMWAIT`)
+/// via `CPUID.(EAX=7, ECX=0):ECX[bit 5]`.
+pub fn has_waitpkg() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let max_leaf = std::arch::x86_64::__cpuid(0).eax;
+            if max_leaf >= 7 {
+                let leaf7 = std::arch::x86_64::__cpuid_count(7, 0);
+                return (leaf7.ecx & (1 << 5)) != 0;
+            }
+        }
+        false
+    })
+}
+
+/// Executes Alder Lake `TPAUSE` (C0.2 state) for `cycles` TSC ticks when `WAITPKG`
+/// is supported, or falls back to `std::hint::spin_loop()`.
+#[inline]
+pub fn tpause_cycles(cycles: u64) {
+    #[cfg(target_arch = "x86_64")]
+    if has_waitpkg() {
+        // SAFETY: `has_waitpkg()` verified `CPUID.(7,0):ECX[5]`; `rdtsc` and
+        // `tpause` (0x66 0x0f 0xae /6, C0.2 hint in ecx=0) are unprivileged.
+        unsafe {
+            let tsc = std::arch::x86_64::_rdtsc().wrapping_add(cycles);
+            let lo = tsc as u32;
+            let hi = (tsc >> 32) as u32;
+            std::arch::asm!(
+                "tpause {ctrl:e}",
+                ctrl = in(reg) 0u32,
+                in("eax") lo,
+                in("edx") hi,
+                options(nomem, nostack)
+            );
+        }
+        return;
+    }
+    let _ = cycles;
+    std::hint::spin_loop();
+}
+
+/// Accelerates a `monitorx`/`mwaitx` fence wait on `addr` until `*addr == wanted`
+/// or `timeout_ms` elapses: first spins briefly in user mode using `TPAUSE`, then
+/// parks via `WaitOnAddress` to eliminate repeated VEH exception storms.
+///
+/// Returns `true` if `*addr == wanted` was observed.
+///
+/// # Safety
+/// `addr` must point to a valid, aligned, readable `AtomicU64` for the duration
+/// of this call.
+pub unsafe fn alderlake_wait_u64(addr: *const AtomicU64, wanted: u64, timeout_ms: u32) -> bool {
+    if addr.is_null() || !(addr as usize).is_multiple_of(align_of::<AtomicU64>()) {
+        return false;
+    }
+    // SAFETY: caller guarantees `addr` is valid, aligned, and readable.
+    let atomic = unsafe { &*addr };
+    let mut current = atomic.load(std::sync::atomic::Ordering::Acquire);
+    if current == wanted {
+        return true;
+    }
+
+    // Short user-mode TPAUSE spin (~40 iterations) catches fast GPU/CPU signals
+    // without entering the kernel.
+    for _ in 0..40 {
+        tpause_cycles(2_000);
+        current = atomic.load(std::sync::atomic::Ordering::Acquire);
+        if current == wanted {
+            return true;
+        }
+    }
+
+    if timeout_ms > 0 {
+        // SAFETY: `addr` and `&current` are valid 8-byte aligned pointers;
+        // `WaitOnAddress` returns immediately if `*addr != current` or after `timeout_ms`.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                addr.cast(),
+                (&raw const current).cast(),
+                size_of::<u64>(),
+                timeout_ms,
+            );
+        }
+        return atomic.load(std::sync::atomic::Ordering::Acquire) == wanted;
+    }
+    false
+}
+
 /// A `mwaitx` of this thread: part of the wait under way, or the first of a new one.
 fn wait_step() {
     let now = clock_us();
@@ -372,7 +468,21 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         ConsoleOnly::Mwaitx => {
             KINDS[K_MWAITX].fetch_add(1, Relaxed);
             wait_step();
-            std::hint::spin_loop()
+            let (address, wanted) = MONITOR.with(Cell::get);
+            if mwaitx_accel_enabled()
+                && address != 0
+                && address.is_multiple_of(align_of::<AtomicU64>())
+                && readable(address, size_of::<u64>())
+            {
+                // SAFETY: `address` is non-null, 8-byte aligned, and verified readable
+                // via `VirtualQuery`; `alderlake_wait_u64` only performs atomic loads
+                // and `WaitOnAddress` with a bounded 1 ms timeout.
+                unsafe {
+                    alderlake_wait_u64(address as *const AtomicU64, wanted, 1);
+                }
+            } else {
+                tpause_cycles(2_000);
+            }
         }
         ConsoleOnly::Clzero | ConsoleOnly::ClzeroStep { .. } => {
             // The loop `mov rax, ptr; add ptr, 0x40; clzero; cmp ptr, end; jb` (the title's

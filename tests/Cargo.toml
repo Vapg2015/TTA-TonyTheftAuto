@@ -37,10 +37,15 @@ path = "phase5_ray_tracing.rs"
 name = "phase6_profile_and_policy"
 path = "phase6_profile_and_policy.rs"
 
+[[test]]
+name = "phase7_thin_submit_and_wait"
+path = "phase7_thin_submit_and_wait.rs"
+
 [dependencies]
 victory-core.workspace = true
 victory-gpu.workspace = true
 victory-hle.workspace = true
+victory-loader.workspace = true
 victory-shader.workspace = true
 
 [dev-dependencies]

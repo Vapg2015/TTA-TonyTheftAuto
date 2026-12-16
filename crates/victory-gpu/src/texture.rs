@@ -133,15 +133,42 @@ fn staging_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resourc
     host.upload_buffer(size).map(|(buffer, data)| (buffer, data, size))
 }
 
+/// Returns `true` when `VICTORY_TEXTURE_POOL=1` or `VICTORY_STAGING_POOL` enables
+/// texture staging/pool reuse (unless `VICTORY_STAGING_POOL=0`).
+pub fn is_texture_pool_value(
+    texture_pool: Option<&std::ffi::OsStr>,
+    staging_pool: Option<&std::ffi::OsStr>,
+) -> bool {
+    if staging_pool.is_some_and(|v| v == "0") {
+        return false;
+    }
+    texture_pool.is_some_and(|v| v == "1") || staging_pool.is_none_or(|v| v != "0")
+}
+
+/// Whether texture pool reuse is explicitly requested (`VICTORY_TEXTURE_POOL=1`).
+pub fn texture_pool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEXTURE_POOL").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("texture pool reuse enabled (VICTORY_TEXTURE_POOL=1)");
+        }
+        on
+    })
+}
+
 /// Whether staging buffers are taken from and returned to the spare ones
-/// now (`VICTORY_STAGING_POOL`).
+/// now (`VICTORY_STAGING_POOL` or `VICTORY_TEXTURE_POOL=1`).
 fn staging_pool() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     match *MODE.get_or_init(|| match std::env::var("VICTORY_STAGING_POOL").as_deref() {
         Ok("0") => 0,
         Ok("alt") => 2,
-        _ => 1,
+        _ => u8::from(is_texture_pool_value(
+            std::env::var_os("VICTORY_TEXTURE_POOL").as_deref(),
+            std::env::var_os("VICTORY_STAGING_POOL").as_deref(),
+        )),
     }) {
         0 => false,
         1 => true,

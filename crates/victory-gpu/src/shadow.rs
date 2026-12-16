@@ -3956,6 +3956,10 @@ impl Shadow {
     /// `title` is scratch memory. Returns the bytes written to title
     /// memory.
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
+        if crate::backreads::should_skip_wc_copy_back_span(self.len) {
+            crate::backreads::note_skipped(gpu.len() as u64);
+            return 0;
+        }
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;
