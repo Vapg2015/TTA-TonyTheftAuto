@@ -1,5 +1,7 @@
 //! The DLSS plan: what mode, what render sizes, and the frame's camera.
 
+#![allow(dead_code)]
+
 use crate::streamline::abi::*;
 
 /// The DLSS modes we support.
@@ -37,11 +39,11 @@ impl Mode {
 
 /// The modes in the order we try them (largest render first).
 pub const MODES: [u32; 5] = [
-    abi::DLSS_MODE_DLAA,
-    abi::DLSS_MODE_QUALITY,
-    abi::DLSS_MODE_BALANCED,
-    abi::DLSS_MODE_PERFORMANCE,
-    abi::DLSS_MODE_ULTRA_PERFORMANCE,
+    DLSS_MODE_DLAA,
+    DLSS_MODE_QUALITY,
+    DLSS_MODE_BALANCED,
+    DLSS_MODE_PERFORMANCE,
+    DLSS_MODE_ULTRA_PERFORMANCE,
 ];
 
 /// The DLSS mode constants from the SDK.
@@ -57,13 +59,14 @@ pub use abi_mode::*;
 
 /// Picks the DLSS mode whose optimal render size holds the title's render.
 /// The title may render smaller (e.g. 1280x720 on Series S) or larger.
-pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal_of_mode: impl Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
+pub fn pick_mode(render: [u32; 2], _output: [u32; 2], optimal_of_mode: impl Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
     // Try modes from largest render to smallest.
     for &mode in &MODES {
-        if let Some(optimal) = optimal_of_mode(mode) {
-            if optimal[0] >= render[0] && optimal[1] >= render[1] {
-                return Some(mode);
-            }
+        if let Some(optimal) = optimal_of_mode(mode)
+            && optimal[0] >= render[0]
+            && optimal[1] >= render[1]
+        {
+            return Some(mode);
         }
     }
     None
@@ -188,14 +191,14 @@ impl Camera {
     }
 }
 
-/// The input state DLSS needs for a texture in `state`.
-pub fn input_state(state: u32) -> u32 {
+/// The input state DLSS needs for a texture in `_state`.
+pub fn input_state(_state: u32) -> u32 {
     // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
     0x80 | 0x100
 }
 
-/// The output state DLSS needs for a texture in `state`.
-pub fn output_state(state: u32) -> u32 {
+/// The output state DLSS needs for a texture in `_state`.
+pub fn output_state(_state: u32) -> u32 {
     // D3D12_RESOURCE_STATE_UNORDERED_ACCESS
     0x8000
 }

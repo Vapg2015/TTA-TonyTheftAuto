@@ -917,6 +917,10 @@ pub(crate) struct HostList {
     /// requiring post-list `card.before` re-hashing of all carded copies in
     /// `crate::memory`.
     quarantined_raw: std::sync::atomic::AtomicBool,
+    /// Streamline upscaling frame id recorded into this list, if any.
+    upscale_id: std::sync::atomic::AtomicU64,
+    /// Pre-UI HUD-less copy id recorded into this list for Frame Generation, if any.
+    hudless_id: std::sync::atomic::AtomicU64,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -4164,6 +4168,8 @@ impl Host {
                 gather: Mutex::default(),
                 quarantined: Mutex::default(),
                 quarantined_raw: std::sync::atomic::AtomicBool::new(false),
+                upscale_id: std::sync::atomic::AtomicU64::new(0),
+                hudless_id: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -6043,6 +6049,14 @@ impl Host {
             settled += settling.elapsed();
         }
         for list in runs {
+            let upscale = list.upscale_id.load(Ordering::Relaxed);
+            if upscale != 0 {
+                crate::streamline::submitted(upscale);
+            }
+            let hudless = list.hudless_id.load(Ordering::Relaxed);
+            if hudless != 0 {
+                crate::streamline::hudless_submitted(hudless);
+            }
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
@@ -6627,6 +6641,20 @@ impl HostList {
         }
     }
 
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.upscale_id.store(id, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless_id.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless_id.store(id, Ordering::Relaxed);
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -6639,6 +6667,8 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.quarantined.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.quarantined_raw.store(false, Ordering::Relaxed);
+        self.upscale_id.store(0, Ordering::Relaxed);
+        self.hudless_id.store(0, Ordering::Relaxed);
         {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
             let Gather { closed, sets, spare, .. } = &mut *gather;
@@ -8423,6 +8453,9 @@ impl Meter {
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         crate::fpsbox::set(fps);
+        if fps.is_finite() && fps >= 0.0 {
+            METER_FPS_TENTHS.store((fps * 10.0).round().min(99_999.0) as u32, Ordering::Relaxed);
+        }
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
@@ -8800,6 +8833,14 @@ impl Host {
             // The frame rate, into the corner of what is shown (not of the
             // title's own frame, which the lines below read back).
             crate::fpsbox::draw(self, list, &back, (width, height, format));
+            // The stats panel (F3) and settings menu (F1), updated and drawn
+            // while `copy` is open and `back` is in `COPY_DEST`.
+            #[cfg(feature = "diagnostics")]
+            p.panel.frame(p.meter.since.elapsed() >= std::time::Duration::from_secs(1));
+            p.menu.frame();
+            #[cfg(feature = "diagnostics")]
+            p.panel.draw(self, copy, &back, (width, height), format);
+            p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
@@ -8828,13 +8869,6 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            // The stats panel (F3) and settings menu (F1), updated and drawn.
-            #[cfg(feature = "diagnostics")]
-            p.panel.frame(true);
-            p.menu.frame();
-            #[cfg(feature = "diagnostics")]
-            p.panel.draw(self, list, &back, (width, height), format);
-            p.menu.draw(self, list, &back, (width, height), format);
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]

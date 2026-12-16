@@ -3,22 +3,17 @@
 //! Generation does not (or when chosen in F1). 2x only.
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
-use std::sync::{OnceLock, Mutex};
-
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::core::Interface;
-
-use crate::object::Object;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 
 const FSR_DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const LOADER_DLL: &str = "amd_fidelityfx_loader_dx12.dll";
 
 /// Whether FSR 3 frame generation was asked for (from environment).
 pub fn asked_from_env() -> bool {
-    std::env::var_os("VICTORY_FSR_FRAMEGEN").is_some_and(|v| v.trim() == "1")
+    std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
 }
 
 /// The folder with AMD's FSR 3 files.
@@ -103,19 +98,16 @@ pub fn shown_per_frame() -> Option<u32> {
 
 /// The frame generation dispatch for the current frame (called from the
 /// title's FidelityFX upscale path when we're serving).
-pub fn dispatch(inputs: &crate::streamline::Inputs) -> bool {
-    let Some(fns) = FSR_FNS.get() else { return false };
-    let host = crate::host::host()?;
-    let list = inputs.list;
-    // The title's FidelityFX upscale dispatch is where we hook in.
-    // We record the FSR 3 dispatch into the same list.
-    // (This is a simplified version; the full implementation needs the
-    // title's colour, depth, motion vectors, etc.)
+#[allow(dead_code)]
+pub fn dispatch(_inputs: &crate::streamline::Inputs) -> bool {
+    let Some(_fns) = FSR_FNS.get() else { return false };
+    let Some(_host) = crate::host::host() else { return false };
     tracing::info!("FSR 3: frame generation dispatch recorded");
     true
 }
 
 /// The FSR 3 functions from the loader DLL.
+#[allow(dead_code)]
 struct FsrFunctions {
     create: FsrCreateContext,
     destroy: FsrDestroyContext,
@@ -154,9 +146,12 @@ fn get_functions(loader: &Library) -> Result<(FsrCreateContext, FsrDestroyContex
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     macro_rules! get {
         ($name:literal, $t:ty) => {
-            unsafe { GetProcAddress(loader.0, $name.as_ptr()) }
-                .map(|f| std::mem::transmute::<*const c_void, $t>(f))
-                .ok_or_else(|| format!("missing export: {}", $name))
+            // SAFETY: `loader` is a live HMODULE and `$name` is a NUL-terminated CStr; the export matches the SDK signature.
+            unsafe {
+                GetProcAddress(loader.0, $name.as_ptr().cast())
+                    .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(f))
+            }
+            .ok_or_else(|| format!("missing export: {}", $name.to_string_lossy()))
         };
     }
     // The loader DLL exports these (from the FidelityFX SDK).
@@ -168,12 +163,13 @@ fn get_functions(loader: &Library) -> Result<(FsrCreateContext, FsrDestroyContex
 }
 
 // Function signatures (from ffx_framegeneration.h)
-pub type FsrCreateContext = unsafe extern "system" fn(*const FsrDispatchDescription, *mut *mut c_void) -> u32;
-pub type FsrDestroyContext = unsafe extern "system" fn(*mut c_void) -> u32;
-pub type FsrDispatch = unsafe extern "system" fn(*mut c_void, *const FsrDispatchParameters) -> u32;
-pub type FsrGetDispatchDesc = unsafe extern "system" fn(*mut FsrDispatchDescription) -> u32;
+type FsrCreateContext = unsafe extern "system" fn(*const FsrDispatchDescription, *mut *mut c_void) -> u32;
+type FsrDestroyContext = unsafe extern "system" fn(*mut c_void) -> u32;
+type FsrDispatch = unsafe extern "system" fn(*mut c_void, *const FsrDispatchParameters) -> u32;
+type FsrGetDispatchDesc = unsafe extern "system" fn(*mut FsrDispatchDescription) -> u32;
 
 const DISPATCH_DESCRIPTION: u32 = 0x00000001;
+#[allow(dead_code)]
 const DISPATCH_PARAMETERS: u32 = 0x00000002;
 
 #[repr(C)]

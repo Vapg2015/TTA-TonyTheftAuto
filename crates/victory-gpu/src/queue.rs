@@ -19,20 +19,6 @@ const QUEUE_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
-#[cfg(windows)]
-mod behind {
-    use std::sync::OnceLock;
-    use std::env;
-
-    /// Whether the line of submissions is running (VICTORY_ASYNC_SUBMIT=1).
-    pub(super) fn on() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1")
-        })
-    }
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QueueDesc {
@@ -524,10 +510,34 @@ fn wake() {
 /// to run, each time something was added or a fence moved.
 #[cfg(windows)]
 fn worker() {
+    crate::framelog::keep_on_fast_cores("victory-submit");
+    loop {
+        {
+            let mut work = lock(&WORK.0);
+            while !*work {
+                work = WORK.1.wait(work).unwrap_or_else(|e| e.into_inner());
+            }
+            *work = false;
+        }
+        let started = std::time::Instant::now();
+        let (user, kernel) = crate::framelog::thread_times();
+        if crate::framelog::on() {
+            crate::framelog::add(crate::framelog::T::WorkerLooks, 1);
+            if crate::framelog::on_slow_core() {
+                crate::framelog::add(crate::framelog::T::WorkerSlow, 1);
+            }
+        }
+        release_held_now(false);
+        let (user_now, kernel_now) = crate::framelog::thread_times();
+        crate::framelog::add(crate::framelog::T::WorkerUs, started.elapsed().as_micros() as u64);
+        crate::framelog::add(crate::framelog::T::WorkerUserUs, user_now.saturating_sub(user));
+        crate::framelog::add(crate::framelog::T::WorkerKernelUs, kernel_now.saturating_sub(kernel));
+    }
 }
 
 /// Whether the line of submissions is running (VICTORY_ASYNC_SUBMIT=1).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn line_on() -> bool {
     behind()
 }

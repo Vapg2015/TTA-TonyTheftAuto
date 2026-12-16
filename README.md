@@ -1046,6 +1046,7 @@ title's data folder.
 - **Phase 3 — Streaming Stutter Elimination:** O(1) shared-page alias sets, persistent DirectStorage section views, batched `CopyPageMappingsBatchX`, and texture budget smoothing (`plans/documentacao/otimizacao-streaming-xmem.md`).
 - **Phase 4 — GPU Shaders & Multi-Segment Indirect Gather:** `CARD_COMPARE_WIDE` 64-thread compute compare, multi-segment `VICTORY_INDIRECT_GATHER`, and descriptor slot fixes (`plans/documentacao/otimizacao-gpu-shaders-e-indirect.md`).
 - **Phase 5 — End-to-End `wave32` Ray Tracing:** 52/52 `XboxBvhBuilder.dll` and 64/64 `image_bvh*` shaders translated/validated on RTX 4070, bounded pre-mapping, GPU-only BVH default, post-quarantine rehash, and `CopySlotPool` window recycling (`plans/documentacao/ray-tracing-e-iluminacao.md`).
+- **Task 01 — Phase A Fixes & Immutable Profile:** Resolved all 52 `victory-gpu` compile errors and `queue::worker` / `Presenter::draw` regressions from `916b118`, implemented `ensure_outside_game_dir` + `VictoryProfile` (`%LOCALAPPDATA%\victory\profile.toml`), and sanitized `host/menu.rs` and `save_share.rs` against `game_dir` writes (`plans/documentacao/01-fix-phase-a-and-immutable-profile.md`).
 
 ## License
 

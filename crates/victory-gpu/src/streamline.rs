@@ -29,6 +29,9 @@
 //! the swap chain, and what they make).
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+// Foundation hooks (`device_made`, `swap_chain_factory`, `present_begins`, `before_target_draw`)
+// are wired into the live pipeline in Tasks 03 and 04.
+#![allow(dead_code)]
 
 pub(crate) mod abi;
 pub mod plan;
@@ -47,8 +50,8 @@ use windows::core::Interface;
 use crate::list::COPY_DEST;
 use crate::object::Object;
 
-/// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`.
-pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
+/// Fallback relative folder when neither `VICTORY_STREAMLINE_DIR` nor `%LOCALAPPDATA%` is set.
+pub const DEFAULT_DIR: &str = "sdk";
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
@@ -112,16 +115,40 @@ impl Asked {
                 .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
             None => 0,
         };
+        let env_game = std::env::var_os("VICTORY_GAME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let dir = var("VICTORY_STREAMLINE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                victory_core::config::default_victory_root()
+                    .ok()
+                    .map(|root| root.join("sdk"))
+            })
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DIR));
+        let log_dir = var("VICTORY_STREAMLINE_LOG")
+            .filter(|v| !v.trim().is_empty() && v.trim() != "0")
+            .map(PathBuf::from)
+            .and_then(|p| match victory_core::ensure_writable_user_dir(&p, env_game.as_deref()) {
+                Ok(()) => Some(p),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Streamline: refusing VICTORY_STREAMLINE_LOG inside repository or game_dir"
+                    );
+                    None
+                }
+            });
         Ok(Asked {
             dlss: on("VICTORY_DLSS"),
             framegen,
             mode,
             preset,
-            dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
+            dir,
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
-            log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
+            log_dir,
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             fsr_framegen,
@@ -1559,7 +1586,7 @@ let texture = texture_arc.texture.clone();
     }
     let began = std::time::Instant::now();
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(&texture, id) else { return };
     // The target as a copy's source: the composite's own preparation makes
     // it a render target again.
     const COPY_SOURCE: u32 = 0x800;
@@ -1569,7 +1596,7 @@ let texture = texture_arc.texture.clone();
     // family.
     unsafe { list.list.CopyResource(&copy, &texture) };
     list.keep(&copy);
-    list.keep(texture);
+    list.keep(&texture);
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
     pending.push(Copied { id, target: shown, texture: copy });
@@ -1625,6 +1652,44 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         }
     }
     textures.as_ref().map(|t| t.textures[(id % 2) as usize].clone())
+}
+
+fn texture(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: Common::DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: u32,
+) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: flags,
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a committed 2D texture on the default heap.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATES(state as i32),
+            None,
+            &mut out,
+        )?;
+    }
+    out.ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(-2147467259)))
 }
 
 /// A host list that recorded copy `id` of the colour without the interface
@@ -1722,7 +1787,9 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
-        let camera = camera.planes_in_order();
+        let [near, far] = camera.planes_in_order();
+        let mut camera = camera;
+        (camera.near, camera.far) = (near, far);
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -1909,6 +1976,13 @@ static FG_PER: AtomicU32 = AtomicU32::new(1);
 /// What is asked of frame generation now: 0 off, 2..6 frames shown for each one rendered;
 /// `u32::MAX`: not asked yet (then [`framegen_times`], the start's).
 static FG_WANTED_INTERNAL: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn framegen_wanted() -> u32 {
+    match FG_WANTED_INTERNAL.load(Relaxed) {
+        u32::MAX => framegen_times(),
+        wanted => wanted,
+    }
+}
 
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).

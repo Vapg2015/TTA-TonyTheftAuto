@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use crate::policy::ensure_outside_repo;
+use crate::policy::ensure_writable_user_dir;
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -110,30 +110,35 @@ impl Config {
 
     /// Returns `<cache>/<sub>`, creating it, after checking the asset policy.
     pub fn cache_subdir(&self, sub: &str) -> Result<PathBuf> {
-        subdir(&self.cache_dir, sub)
+        subdir(&self.cache_dir, sub, self.game_dir.as_deref())
     }
 
     /// Returns `<data>/<sub>`, creating it, after checking the asset policy.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
-        subdir(&self.data_dir, sub)
+        subdir(&self.data_dir, sub, self.game_dir.as_deref())
     }
 }
 
-fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
+fn subdir(root: &Path, sub: &str, game_dir: Option<&Path>) -> Result<PathBuf> {
     let dir = root.join(sub);
-    ensure_outside_repo(&dir)?;
+    ensure_writable_user_dir(&dir, game_dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
-fn default_dir(name: &str) -> Result<PathBuf> {
+/// `%LOCALAPPDATA%/victory` (elsewhere the XDG or home cache root for VIctory).
+pub fn default_victory_root() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set VICTORY_CACHE_DIR and VICTORY_DATA_DIR")?;
-    Ok(base.join("victory").join(name))
+    Ok(base.join("victory"))
+}
+
+/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+pub(crate) fn default_dir(name: &str) -> Result<PathBuf> {
+    Ok(default_victory_root()?.join(name))
 }
 
 #[cfg(test)]
@@ -213,5 +218,20 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.data_subdir("x").is_err());
+    }
+
+    #[test]
+    fn cache_and_data_inside_game_dir_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game_dir = tmp.path().join("game");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let cfg = Config {
+            game_dir: Some(game_dir.clone()),
+            cache_dir: game_dir.join("cache"),
+            data_dir: game_dir.join("Saves"),
+            ..Default::default()
+        };
+        assert!(cfg.cache_subdir("shaders").is_err());
+        assert!(cfg.data_subdir("slot0").is_err());
     }
 }

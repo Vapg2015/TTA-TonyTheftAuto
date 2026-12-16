@@ -31,7 +31,7 @@ pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
     let texture_arc = crate::resource::host_copy(resource)?;
     let texture = texture_arc.texture.clone();
     let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
-    if !aliased && crate::texture::title_written(texture) {
+    if !aliased && crate::texture::title_written(&texture) {
         crate::texture::upload(list, resource, &texture);
     }
     list.twin_use(resource, false, false);

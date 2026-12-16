@@ -37,11 +37,11 @@ const UPLOADS: usize = 4;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PANEL").is_some_and(|v| v == "1"))
 }
 
 /// Whether it is shown now.
-fn shown() -> &'static AtomicBool {
+pub(super) fn shown() -> &'static AtomicBool {
     static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
@@ -221,7 +221,7 @@ impl Buffers {
 }
 
 /// The panel of a presenter.
-pub(super) struct Panel {
+pub struct Panel {
     since: Instant,
     frames: u32,
     last: Instant,
@@ -301,9 +301,6 @@ impl Panel {
             return;
         }
         let began = Instant::now();
-        // Not the title's: the frame recorder leaves it out.
-        #[cfg(feature = "diagnostics")]
-        let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)

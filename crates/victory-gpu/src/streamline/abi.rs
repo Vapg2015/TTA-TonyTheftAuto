@@ -3,12 +3,9 @@
 //! The SDK headers are at `NVIDIA-RTX/Streamline` (git-ignored). These are
 //! the parts we use, copied from the headers and adapted to Rust.
 
-use std::ffi::c_void;
-use std::mem;
+#![allow(dead_code)]
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::core::GUID;
+use std::ffi::c_void;
 
 // From sl_struct.h
 pub type SlResult = u32;
@@ -101,10 +98,10 @@ impl BaseStructure {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Preferences {
     pub base: BaseStructure,
-    pub show_console: u32,
+    pub show_console: bool,
     pub log_level: u32,
     pub paths_to_plugins: *const *const u16,
     pub num_paths_to_plugins: u32,
@@ -181,17 +178,17 @@ impl Resource {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct ResourceTag {
     pub base: BaseStructure,
-    pub resource: Resource,
+    pub resource: *mut Resource,
     pub tag_type: u32,
     pub valid: u32,
     pub extent: Extent,
 }
 
 impl ResourceTag {
-    pub fn new(resource: Resource, tag_type: u32, valid: u32, extent: Extent) -> Self {
+    pub fn new(resource: *mut Resource, tag_type: u32, valid: u32, extent: Extent) -> Self {
         Self { base: BaseStructure::new(RESOURCE_TAG, 1), resource, tag_type, valid, extent }
     }
 }
@@ -273,7 +270,7 @@ pub struct DlssgOptions {
     pub num_back_buffers: u32,
     pub color_width: u32,
     pub color_height: u32,
-    pub on_error_callback: Option<unsafe extern "C" fn(u32, *const i8)>,
+    pub on_error_callback: Option<unsafe extern "C" fn(*const i32)>,
 }
 
 impl DlssgOptions {
@@ -295,7 +292,7 @@ pub struct ReflexOptions {
     pub base: BaseStructure,
     pub mode: u32,
     pub frame_limit_us: u32,
-    pub use_markers_to_optimize: u32,
+    pub use_markers_to_optimize: bool,
     pub virtual_key: u32,
     pub id_thread: u32,
 }
@@ -462,11 +459,11 @@ pub fn result_name(code: SlResult) -> &'static str {
         0x8000005D => "FEATURE_ERROR_PREFERENCES",
         0x8000005E => "FEATURE_ERROR_ADAPTER_INFO",
         0x8000005F => "FEATURE_ERROR_RESOURCE",
-        0x8000005F => "FEATURE_ERROR_RESOURCE_TAG",
-        0x80000060 => "FEATURE_ERROR_EXTENT",
-        0x80000061 => "FEATURE_ERROR_VIEWPORT",
-        0x80000062 => "FEATURE_ERROR_CAMERA",
-        0x80000063 => "FEATURE_ERROR_CONSTANTS_STRUCT",
+        0x80000060 => "FEATURE_ERROR_RESOURCE_TAG",
+        0x80000061 => "FEATURE_ERROR_EXTENT",
+        0x80000062 => "FEATURE_ERROR_VIEWPORT",
+        0x80000063 => "FEATURE_ERROR_CAMERA",
+        0x80000064 => "FEATURE_ERROR_CONSTANTS_STRUCT",
         _ => "UNKNOWN_ERROR",
     }
 }

@@ -8,10 +8,9 @@
 //! input module); a pad still works.
 //!
 //! The settings are read once at start, so a change is saved at once (as well as by the save
-//! lines) to the file
-//! `VICTORY_MENU_FILE` names (`scripts\play-foxhound.ps1` sets it to
-//! `victory-settings.txt` in the repository's folder and applies it at every
-//! start) and takes effect at the next start; "SAVE AND RESTART" starts the
+//! lines) to the external user settings file (`VICTORY_MENU_FILE` or
+//! `%LOCALAPPDATA%\victory\victory-settings.txt`, strictly outside both the repository and
+//! `game_dir`) and takes effect at the next start; "SAVE AND RESTART" starts the
 //! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
@@ -55,24 +54,24 @@ const ABOUT_PRELOAD: [&str; 3] = [
 const EXPORT: usize = 4;
 const IMPORT: usize = 5;
 const ABOUT_EXPORT: [&str; 3] = [
-    "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
+    "MAKES A ZIP OF YOUR SAVE IN LOCALAPPDATA/VICTORY/SAVES.",
+    "THE GAME FOLDER STAYS READ-ONLY. SEND THAT ZIP TO SHARE IT.",
     "YOUR SAVE STAYS AS IT IS. GAME SETTINGS ARE LEFT OUT.",
 ];
 const ABOUT_IMPORT: [&str; 3] = [
-    "PUT A SAVE ZIP INTO SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE, THEN PRESS ENTER HERE AND",
-    "PICK IT FROM THE LIST. YOUR GAME SETTINGS ARE KEPT.",
+    "PUT A SAVE ZIP INTO LOCALAPPDATA/VICTORY/SAVES,",
+    "THEN PRESS ENTER HERE AND PICK IT FROM THE LIST.",
+    "THE GAME FOLDER IS NEVER WRITTEN. SETTINGS ARE KEPT.",
 ];
-/// The list IMPORT SAVE opens: the saves in `Saves`, then a line back to the settings.
+/// The list IMPORT SAVE opens: the saves in `LOCALAPPDATA/victory/saves`, then a line back to the settings.
 const PICK_TITLE: &str = "IMPORT SAVE                       ESC GOES BACK";
 const PICK_HELP: &str = "UP/DOWN PICK  ENTER TWICE IMPORTS IT";
-const PICK_NONE: &str = "  NONE YET: PUT A SAVE ZIP INTO SAVES IN THE GAME FOLDER";
+const PICK_NONE: &str = "  NONE YET: PUT A SAVE ZIP INTO LOCALAPPDATA/VICTORY/SAVES";
 const PICK_BACK: &str = "BACK TO THE SETTINGS";
 const ABOUT_PICK: [&str; 3] = [
-    "THE SAVE ZIPS IN SAVES, IN THE GAME FOLDER, NEWEST FIRST.",
+    "THE SAVE ZIPS IN LOCALAPPDATA/VICTORY/SAVES, NEWEST FIRST.",
     "ENTER TWICE: THE GAME RESTARTS WITH THE SAVE PICKED.",
-    "YOUR OLD SAVE IS ZIPPED INTO SAVES FIRST, SO IT IS KEPT.",
+    "YOUR OLD SAVE IS BACKED UP OUTSIDE THE GAME FOLDER FIRST.",
 ];
 /// The note after the first Enter on a save in the list: the second one imports it.
 const CONFIRM_IMPORT: &str = "ENTER AGAIN: IMPORT IT AND RESTART THE GAME";
@@ -198,7 +197,7 @@ const ACTIONS: [&str; 8] = [
     "SAVE FOR NEXT START",
     "PRELOAD SHADERS (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
-    "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
+    "EXPORT SAVE (TO LOCALAPPDATA/VICTORY/SAVES)",
     "IMPORT SAVE (PICK FROM SAVES)",
     "KEY BINDINGS (MOUSE AND KEYBOARD)",
     "CLOSE",
@@ -245,11 +244,25 @@ pub(crate) fn warmup_seconds() -> Option<u64> {
     get("VICTORY_WARMUP_RESTART").parse().ok().filter(|s| *s > 0)
 }
 
+/// Validates that `path` lies outside both `.victory-root` and `VICTORY_GAME_DIR`.
+pub(crate) fn allowed_write_path(path: &std::path::Path) -> bool {
+    !path.as_os_str().is_empty()
+        && victory_core::ensure_writable_user_dir(path, crate::save_share::env_game_dir().as_deref())
+            .is_ok()
+}
+
 /// Marks this victory.exe as warmed up, whether it went down. Only a
 /// written mark can end the warm-up: the launcher arms a new one whenever
 /// none exists (`apps/victory/src/play.rs`, `warmup_mark`), so the write's
 /// result is what decides whether the restart is safe to do.
 fn mark_written(mark: &std::path::Path) -> bool {
+    if !allowed_write_path(mark) {
+        tracing::warn!(
+            mark = %mark.display(),
+            "settings menu: refusing warm-up mark inside repository or game directory"
+        );
+        return false;
+    }
     if let Some(dir) = mark.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -257,6 +270,7 @@ fn mark_written(mark: &std::path::Path) -> bool {
 }
 
 /// The start's notice lines for the warm-up start ([`warmup_seconds`]).
+#[allow(dead_code)]
 pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
     vec![
         "FIRST START OF THIS VERSION: A ONE-TIME WARM-UP".to_owned(),
@@ -268,23 +282,36 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
     ]
 }
 
-/// Starts `command_line` in a console window of its own, with that console's input and output.
-/// (`std::process::Command` always hands its child this process's standard handles: the restarted
-/// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
-/// launcher waiting on that pipe.)
-fn new_console(command_line: &str) -> std::io::Result<()> {
+/// Starts `executable` directly in a console window of its own (`bInheritHandles = 0`,
+/// `CREATE_NEW_CONSOLE`) without invoking `cmd.exe` or `powershell.exe`.
+fn new_console(executable: &std::path::Path, raw_args: &str) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
-    let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+    if !executable.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "launcher executable not found",
+        ));
+    }
+    let app: Vec<u16> = executable.as_os_str().encode_wide().chain(Some(0)).collect();
+    let trimmed_args = raw_args.trim();
+    let cmd_str = if trimmed_args.is_empty() {
+        format!("\"{}\"", executable.display())
+    } else {
+        format!("\"{}\" {}", executable.display(), trimmed_args)
+    };
+    let mut line: Vec<u16> = cmd_str.encode_utf16().chain(Some(0)).collect();
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited; this
-    // process's environment and folder.
+    // SAFETY: `app` and `line` are NUL-terminated UTF-16 buffers; no handles inherited.
     let made = unsafe {
         CreateProcessW(
-            std::ptr::null(),
+            app.as_ptr(),
             line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
@@ -700,19 +727,10 @@ impl Menu {
         }
     }
 
-    /// A setting the build reads at each use: changed in this run's environment at once.
+    /// Applies a live setting immediately via its dedicated atomic state (without mutating the
+    /// process environment block while background D3D12/DirectStorage threads are running).
     fn apply_live(&self, i: usize) {
         let (var, value) = (ITEMS[i].var, &self.values[i]);
-        // SAFETY: the variables changed here are read by this build with
-        // std::env::var at each use; Windows' environment block is locked by
-        // the process heap's routines, and std holds its own lock.
-        unsafe {
-            if value.is_empty() {
-                std::env::remove_var(var);
-            } else {
-                std::env::set_var(var, value);
-            }
-        }
         match var {
             // Off (0) or the frames shown for each one rendered, from the next present on.
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
@@ -725,10 +743,23 @@ impl Menu {
 
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
-        let Some(path) = settings_file() else {
+        let menu_file_set = std::env::var_os("VICTORY_MENU_FILE").is_some();
+        self.save_to(settings_file(), menu_file_set)
+    }
+
+    fn save_to(&mut self, path: Option<std::path::PathBuf>, menu_file_set: bool) -> bool {
+        let Some(path) = path else {
             self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
             return false;
         };
+        if !allowed_write_path(&path) {
+            tracing::warn!(
+                path = %path.display(),
+                "settings menu: refusing to write settings inside repository or game directory"
+            );
+            self.note = "REFUSED: SETTINGS PATH IS INSIDE REPO OR GAME FOLDER".to_owned();
+            return false;
+        }
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -753,7 +784,7 @@ impl Menu {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
-                self.note = if std::env::var_os("VICTORY_MENU_FILE").is_some() {
+                self.note = if menu_file_set {
                     "SAVED. APPLIES AT THE NEXT START"
                 } else {
                     // Started some other way (a script, another launcher): the file `victory play`
@@ -771,26 +802,24 @@ impl Menu {
         }
     }
 
-    /// Starts the launcher again in a new console, a few seconds on, and ends this run.
-    /// `preload`: the launcher makes every shader first (`VICTORY_PRELOAD=1`, for that start alone).
+    /// Starts the launcher executable directly in a new console and ends this run.
+    /// `preload`: sets `VICTORY_PRELOAD=1` for the spawned launcher process.
     fn restart(&mut self, preload: bool) {
         let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") else {
             self.note = "SAVED. START THE LAUNCHER AGAIN YOURSELF".to_owned();
             return;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
+        let play_path = std::path::PathBuf::from(play);
         let args = get("VICTORY_MENU_ARGS");
-        // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
-        // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
-        // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
-        // its window until Enter.
-        let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
-            if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
-        );
-        match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
+        if preload {
+            // SAFETY: set immediately before spawning the replacement process and terminating this one.
+            unsafe {
+                std::env::set_var("VICTORY_PRELOAD", "1");
+            }
+        }
+        match new_console(&play_path, &args) {
             Ok(()) => {
-                tracing::info!(command, preload, "settings menu: restarting");
+                tracing::info!(exe = %play_path.display(), preload, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
@@ -801,6 +830,12 @@ impl Menu {
                 std::process::exit(0);
             }
             Err(e) => {
+                if preload {
+                    // SAFETY: rollback preload env var on failed spawn.
+                    unsafe {
+                        std::env::remove_var("VICTORY_PRELOAD");
+                    }
+                }
                 tracing::warn!(error = %e, "settings menu: restart failed");
                 self.note = "SAVED, BUT THE RESTART FAILED".to_owned();
             }
@@ -870,7 +905,7 @@ impl Menu {
                 self.note = if e.kind() == std::io::ErrorKind::NotFound {
                     "NOTHING TO EXPORT: THE GAME HAS NOT SAVED YET"
                 } else {
-                    "EXPORT FAILED: THE GAME FOLDER CANNOT BE WRITTEN"
+                    "EXPORT FAILED: COULD NOT WRITE SAVE ARCHIVE"
                 }
                 .to_owned();
             }
@@ -908,6 +943,10 @@ impl Menu {
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
         if let Some(path) = settings_file() {
+            if !allowed_write_path(&path) {
+                self.note = "REFUSED: SETTINGS PATH IS INSIDE REPO OR GAME FOLDER".to_owned();
+                return;
+            }
             let _ = std::fs::remove_file(path);
         }
         self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
@@ -1060,9 +1099,6 @@ impl Menu {
         if !open && line.is_none() {
             return;
         }
-        // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
-        #[cfg(feature = "diagnostics")]
-        let _ours = crate::replay::record::unrecorded();
         let scale = (height / 540).max(1);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             std::mem::forget(self.buffers.take());
@@ -1172,6 +1208,11 @@ mod binds {
             Binds { file: PathBuf::new(), text: text.to_owned(), at: 0, waiting: None }
         }
 
+        #[cfg(test)]
+        pub(super) fn with_file(file: PathBuf, text: &str) -> Binds {
+            Binds { file, text: text.to_owned(), at: 0, waiting: None }
+        }
+
         /// What the file sets `name` to, upper case ("" if nothing).
         pub(super) fn value(&self, name: &str) -> String {
             self.text.lines().find_map(|l| setting(l, name)).map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default()
@@ -1179,6 +1220,13 @@ mod binds {
 
         /// `name` set to `value` (its first line replaced, others of it dropped), written.
         pub(super) fn set(&mut self, name: &str, value: &str) -> bool {
+            if !super::allowed_write_path(&self.file) {
+                tracing::warn!(
+                    path = %self.file.display(),
+                    "settings menu: refusing to write bindings.ini inside repository or game directory"
+                );
+                return false;
+            }
             self.text = with(&self.text, name, value);
             let written = std::fs::write(&self.file, &self.text).is_ok();
             if written {
@@ -1295,26 +1343,27 @@ mod tests {
 
     #[test]
     fn a_change_is_saved_at_once_however_the_game_was_started() {
-        let home = std::env::temp_dir().join(format!("victory-menu-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        // SAFETY: no other test in this crate reads these two.
-        unsafe {
-            std::env::remove_var("VICTORY_MENU_FILE");
-            std::env::set_var("VICTORY_HOME", &home);
-        }
+        let home = tempfile::tempdir().unwrap();
+        let settings_path = home.path().join("victory-settings.txt");
         let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
-        menu.change_and_save(dlss, 1);
-        let text = std::fs::read_to_string(home.join("victory-settings.txt")).expect("saved without a save line");
+        menu.change(dlss, 1);
+        assert!(menu.save_to(Some(settings_path.clone()), false));
+        let text = std::fs::read_to_string(&settings_path).expect("saved without a save line");
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
         assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
         // Every note fits the box and has its letters.
-        for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
+        for note in [
+            menu.note.as_str(),
+            "SAVED. ON NOW",
+            "SAVED. APPLIES AT THE NEXT START",
+            "NO FOLDER FOR THE SETTINGS FILE",
+            "REFUSED: SETTINGS PATH IS INSIDE REPO OR GAME FOLDER",
+        ] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
             assert!(note.bytes().all(|c| glyph(c) != glyph(b'#')), "{note}");
         }
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1364,7 +1413,7 @@ mod tests {
         }
         assert_eq!(ACTIONS[PRELOAD], "PRELOAD SHADERS (RESTARTS THE GAME)");
         assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
-        assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
+        assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO LOCALAPPDATA/VICTORY/SAVES)");
         assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
         let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
         for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&pick) {
@@ -1526,5 +1575,18 @@ mod tests {
         let lines = check(&menu);
         assert!(lines.iter().any(|l| l == PICK_NONE));
         assert!(lines.iter().any(|l| l == &format!("> {PICK_BACK}")));
+    }
+
+    #[test]
+    fn refuses_writes_inside_repo_and_game_dir() {
+        let repo_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("victory-settings.txt");
+        assert!(!allowed_write_path(&repo_file));
+        assert!(!mark_written(&repo_file));
+        assert!(!repo_file.exists());
+
+        let repo_binds_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings.ini");
+        let mut repo_binds = binds::Binds::with_file(repo_binds_path.clone(), "RT = Mouse1\r\n");
+        assert!(!repo_binds.set("RT", "Mouse2"));
+        assert!(!repo_binds_path.exists());
     }
 }

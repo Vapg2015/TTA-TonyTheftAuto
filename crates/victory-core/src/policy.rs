@@ -25,6 +25,11 @@ pub enum PolicyError {
          (see docs/asset-policy.md)"
     )]
     InsideRepo { path: PathBuf, root: PathBuf },
+    #[error(
+        "refusing to write {path}: it is inside the immutable game directory ({game_dir}). \
+         Keep caches, saves, profiles and SDK files outside the game dump"
+    )]
+    InsideGameDir { path: PathBuf, game_dir: PathBuf },
     #[error("cannot resolve {path}: {source}")]
     Io {
         path: PathBuf,
@@ -62,9 +67,68 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Returns `Ok` only if `path` does not resolve to `game_dir` or any path beneath it.
+///
+/// If `game_dir` points at an existing file (such as `game_scarlett_master.exe`), its parent
+/// directory is treated as the protected game root.
+pub fn ensure_outside_game_dir(path: &Path, game_dir: &Path) -> Result<(), PolicyError> {
+    let resolved_path = resolve(path)?;
+    let resolved_game = resolve(game_dir)?;
+    let effective_game_dir = if resolved_game.is_file() {
+        resolved_game.parent().unwrap_or(&resolved_game)
+    } else {
+        resolved_game.as_path()
+    };
+
+    if path_starts_with(&resolved_path, effective_game_dir) {
+        return Err(PolicyError::InsideGameDir {
+            path: path.to_path_buf(),
+            game_dir: effective_game_dir.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// Validates that a writable destination (`cache_dir`, `data_dir`, `sdk_dir`, `profile.toml`,
+/// `bindings.ini`, save archives, or logs) lies outside both the repository and `game_dir`.
+pub fn ensure_writable_user_dir(path: &Path, game_dir: Option<&Path>) -> Result<(), PolicyError> {
+    ensure_outside_repo(path)?;
+    if let Some(gd) = game_dir
+        && !gd.as_os_str().is_empty()
+    {
+        ensure_outside_game_dir(path, gd)?;
+    }
+    Ok(())
+}
+
+/// Returns true if `resolved_child` is equal to or nested inside `resolved_base`,
+/// using case-insensitive component comparison on Windows.
+pub(crate) fn path_starts_with(resolved_child: &Path, resolved_base: &Path) -> bool {
+    if !cfg!(windows) {
+        return resolved_child.starts_with(resolved_base);
+    }
+    let child_key = canonical_compare_components(resolved_child);
+    let base_key = canonical_compare_components(resolved_base);
+    !base_key.is_empty()
+        && child_key.len() >= base_key.len()
+        && child_key[..base_key.len()] == base_key[..]
+}
+
+fn canonical_compare_components(path: &Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    Path::new(stripped)
+        .components()
+        .filter_map(|c| match c {
+            Component::CurDir => None,
+            other => Some(other.as_os_str().to_string_lossy().to_lowercase()),
+        })
+        .collect()
+}
+
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
 /// rest, so that paths which do not exist yet can still be compared.
-fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
+pub(crate) fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -155,5 +219,35 @@ mod tests {
     fn accepts_unrelated_directories() {
         let tmp = tempfile::tempdir().unwrap();
         ensure_outside_repo(&tmp.path().join("does").join("not").join("exist")).unwrap();
+    }
+
+    #[test]
+    fn rejects_paths_inside_game_dir_and_dotdot_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game_dir = tmp.path().join("GameDump");
+        let user_dir = tmp.path().join("UserVictory");
+        std::fs::create_dir_all(&game_dir).unwrap();
+
+        assert!(matches!(
+            ensure_outside_game_dir(&game_dir, &game_dir),
+            Err(PolicyError::InsideGameDir { .. })
+        ));
+        assert!(matches!(
+            ensure_outside_game_dir(&game_dir.join("Saves").join("slot1.zip"), &game_dir),
+            Err(PolicyError::InsideGameDir { .. })
+        ));
+        let traversal = user_dir.join("..").join("GameDump").join("profile.toml");
+        assert!(matches!(
+            ensure_outside_game_dir(&traversal, &game_dir),
+            Err(PolicyError::InsideGameDir { .. })
+        ));
+        if cfg!(windows) {
+            let upper = tmp.path().join("GAMEDUMP").join("cache");
+            assert!(matches!(
+                ensure_outside_game_dir(&upper, &game_dir),
+                Err(PolicyError::InsideGameDir { .. })
+            ));
+        }
+        ensure_writable_user_dir(&user_dir.join("profile.toml"), Some(&game_dir)).unwrap();
     }
 }
