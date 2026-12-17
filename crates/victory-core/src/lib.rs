@@ -9,6 +9,7 @@ pub mod config;
 pub mod logging;
 pub mod policy;
 pub mod profile;
+pub mod sdk;
 
 pub use config::Config;
 pub use policy::{

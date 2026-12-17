@@ -28,6 +28,10 @@ pub const REFLEX_OPTIONS: u32 = 0x0000000D;
 pub const PCL_OPTIONS: u32 = 0x0000000E;
 pub const CONSTANTS: u32 = 0x0000000F;
 pub const CAMERA: u32 = 0x00000010;
+pub const DLSSD_OPTIONS: u32 = 0x00000011;
+pub const NIS_OPTIONS: u32 = 0x00000012;
+pub const DEEPDVC_OPTIONS: u32 = 0x00000013;
+pub const NRD_OPTIONS: u32 = 0x00000014;
 
 // Features
 pub const FEATURE_DLSS: u32 = 0x00000001;
@@ -37,6 +41,8 @@ pub const FEATURE_NRD: u32 = 0x00000004;
 pub const FEATURE_PCL: u32 = 0x00000005;
 // [INCERTEZA-3]: verify exact Streamline 2.14 feature/buffer IDs against signed SDK headers in Task 04.
 pub const FEATURE_DLSS_RR: u32 = 0x00000006;
+pub const FEATURE_NIS: u32 = 0x00000007;
+pub const FEATURE_DEEPDVC: u32 = 0x00000008;
 
 // From sl_constants.h
 pub const DLSSG_ON: u32 = 1;
@@ -364,10 +370,105 @@ pub type SlShutdown = unsafe extern "system" fn() -> SlResult;
 
 pub type SlDlssGetOptimalSettings = unsafe extern "system" fn(*const DlssOptions, *mut DlssOptimalSettings) -> SlResult;
 pub type SlDlssSetOptions = unsafe extern "system" fn(*const ViewportHandle, *const DlssOptions) -> SlResult;
+pub type SlDlssDSetOptions = unsafe extern "system" fn(*const ViewportHandle, *const DlssDOptions) -> SlResult;
 pub type SlDlssgSetOptions = unsafe extern "system" fn(*const ViewportHandle, *const DlssgOptions) -> SlResult;
 pub type SlDlssgGetState = unsafe extern "system" fn(*const ViewportHandle, *mut DlssgState, *mut c_void) -> SlResult;
 pub type SlReflexSetOptions = unsafe extern "system" fn(*const ReflexOptions) -> SlResult;
+pub type SlReflexSleep = unsafe extern "system" fn(u32) -> SlResult;
 pub type SlPclSetMarker = unsafe extern "system" fn(u32, *mut FrameToken) -> SlResult;
+pub type SlNisSetOptions = unsafe extern "system" fn(*const ViewportHandle, *const NisOptions) -> SlResult;
+pub type SlDeepDvcSetOptions = unsafe extern "system" fn(*const ViewportHandle, *const DeepDvcOptions) -> SlResult;
+pub type SlNrdSetConstants = unsafe extern "system" fn(*const ViewportHandle, *const NrdOptions) -> SlResult;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DlssDOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub preset: u32,
+    pub normal_roughness_mode: u32,
+    pub pre_exposure: f32,
+    pub color_buffers_hdr: u32,
+    pub use_auto_exposure: u32,
+    pub sharpness: f32,
+}
+
+impl DlssDOptions {
+    pub fn new(mode: u32, output: [u32; 2], preset: u32) -> Self {
+        Self {
+            base: BaseStructure::new(DLSSD_OPTIONS, 1),
+            mode,
+            output_width: output[0],
+            output_height: output[1],
+            preset,
+            normal_roughness_mode: 1,
+            pre_exposure: 1.0,
+            color_buffers_hdr: 0,
+            use_auto_exposure: 0,
+            sharpness: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NisOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub hdr_mode: u32,
+    pub sharpness: f32,
+}
+
+impl NisOptions {
+    pub fn new(mode: u32, hdr_mode: u32, sharpness: f32) -> Self {
+        Self {
+            base: BaseStructure::new(NIS_OPTIONS, 1),
+            mode,
+            hdr_mode,
+            sharpness,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DeepDvcOptions {
+    pub base: BaseStructure,
+    pub mode: u32,
+    pub intensity: f32,
+    pub saturation_boost: f32,
+}
+
+impl DeepDvcOptions {
+    pub fn new(mode: u32, intensity: f32, saturation_boost: f32) -> Self {
+        Self {
+            base: BaseStructure::new(DEEPDVC_OPTIONS, 1),
+            mode,
+            intensity,
+            saturation_boost,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NrdOptions {
+    pub base: BaseStructure,
+    pub method_mask: u32,
+    pub enable: u32,
+}
+
+impl NrdOptions {
+    pub fn new(method_mask: u32, enable: bool) -> Self {
+        Self {
+            base: BaseStructure::new(NRD_OPTIONS, 1),
+            method_mask,
+            enable: boolean(enable),
+        }
+    }
+}
 
 pub fn result_name(code: SlResult) -> &'static str {
     match code {

@@ -8892,6 +8892,11 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let proxied = crate::streamline::swap_chain_factory(&factory);
+            let (sc_factory, sc_queue) = match &proxied {
+                Some((f, q)) => (f, q),
+                None => (&factory, &self.queue),
+            };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -8905,9 +8910,10 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+            let swap_chain = sc_factory
+                .CreateSwapChainForHwnd(sc_queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            crate::streamline::apply_swap_color_space(&swap_chain, format);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");

@@ -35,8 +35,13 @@
 
 pub mod abi;
 pub mod plan;
+pub mod suite;
 
 pub use plan::Mode;
+pub use suite::{
+    AdaSuiteAsked, AdaSuiteStatus, RR_HYSTERESIS_FRAMES, UpscalerController, UpscalerDecision,
+    UpscalerState,
+};
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -93,6 +98,8 @@ pub struct Asked {
     /// FidelityFX upscales, made for the Series S sizes only: FSR 3 frame
     /// generation, which needs that upscaling, runs on Series X with DLSS only.
     pub series_s: bool,
+    /// Ada full-suite toggles (`sl.dlss_d` RR, `sl.reflex`, `sl.nis`, `sl.deepdvc`, `sl.nrd`).
+    pub ada: suite::AdaSuiteAsked,
 }
 
 impl Asked {
@@ -154,6 +161,7 @@ impl Asked {
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
+            ada: suite::AdaSuiteAsked::from_env(),
         })
     }
 
@@ -319,15 +327,28 @@ static PLAN: OnceLock<Plan> = OnceLock::new();
 struct Functions {
     dlss_optimal: Option<abi::SlDlssGetOptimalSettings>,
     dlss_set_options: Option<abi::SlDlssSetOptions>,
+    dlssd_set_options: Option<abi::SlDlssDSetOptions>,
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+    nis_set_options: Option<abi::SlNisSetOptions>,
+    deepdvc_set_options: Option<abi::SlDeepDvcSetOptions>,
+    nrd_set_constants: Option<abi::SlNrdSetConstants>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
+static DLSS_RR_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
+static NIS_READY: AtomicBool = AtomicBool::new(false);
+static DEEPDVC_READY: AtomicBool = AtomicBool::new(false);
+static NRD_READY: AtomicBool = AtomicBool::new(false);
+static REFLEX_BOOST: AtomicBool = AtomicBool::new(false);
+static EVICTED_RR_COUNT: AtomicU64 = AtomicU64::new(0);
+static EVICTED_SR_COUNT: AtomicU64 = AtomicU64::new(0);
+static UPSCALER_CTRL: Mutex<Option<suite::UpscalerController>> = Mutex::new(None);
 
 /// Streamline's proxies kept for frame generation: the device that made the
 /// direct queue and the queue the swap chain is made on.
@@ -610,9 +631,23 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     let mut features = Vec::new();
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
+        if asked.ada.ray_reconstruction {
+            features.push(abi::FEATURE_DLSS_RR);
+        }
     }
     if framegen_asked {
         features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+    } else if asked.ada.reflex_mode != victory_core::ReflexMode::Off {
+        features.extend([abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+    }
+    if asked.ada.nis {
+        features.push(abi::FEATURE_NIS);
+    }
+    if asked.ada.deepdvc {
+        features.push(abi::FEATURE_DEEPDVC);
+    }
+    if asked.ada.nrd {
+        features.push(abi::FEATURE_NRD);
     }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
@@ -988,13 +1023,56 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         let ready = functions.dlss_optimal.is_some() && functions.dlss_set_options.is_some();
         log_version(sl, abi::FEATURE_DLSS, "DLSS Super Resolution");
         DLSS_READY.store(ready, Release);
+
+        let mut rr_ready = false;
+        if plan.asked.ada.ray_reconstruction {
+            functions.dlssd_set_options = f!(abi::FEATURE_DLSS_RR, c"slDLSSDSetOptions", abi::SlDlssDSetOptions);
+            rr_ready = functions.dlssd_set_options.is_some();
+            if rr_ready {
+                log_version(sl, abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction");
+            }
+            DLSS_RR_READY.store(rr_ready, Release);
+        }
+        if let Ok(mut ctrl) = UPSCALER_CTRL.lock() {
+            *ctrl = Some(suite::UpscalerController::new(plan.asked.ada.preference, rr_ready, ready));
+        }
+    }
+    if plan.asked.ada.nis {
+        functions.nis_set_options = f!(abi::FEATURE_NIS, c"slNISSetOptions", abi::SlNisSetOptions);
+        NIS_READY.store(functions.nis_set_options.is_some(), Release);
+    }
+    if plan.asked.ada.deepdvc {
+        functions.deepdvc_set_options = f!(abi::FEATURE_DEEPDVC, c"slDeepDVCSetOptions", abi::SlDeepDvcSetOptions);
+        DEEPDVC_READY.store(functions.deepdvc_set_options.is_some(), Release);
+    }
+    if plan.asked.ada.nrd {
+        functions.nrd_set_constants = f!(abi::FEATURE_NRD, c"slNRDSetConstants", abi::SlNrdSetConstants);
+        NRD_READY.store(functions.nrd_set_constants.is_some(), Release);
     }
     let mut queue = None;
+    if plan.framegen || plan.asked.ada.reflex_mode != victory_core::ReflexMode::Off {
+        functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
+        functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        if let Some(reflex) = functions.reflex_set_options {
+            let boost = matches!(plan.asked.ada.reflex_mode, victory_core::ReflexMode::LowLatencyBoost);
+            let options = abi::ReflexOptions {
+                base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+                mode: if boost { abi::REFLEX_LOW_LATENCY_BOOST } else { abi::REFLEX_LOW_LATENCY },
+                frame_limit_us: 0,
+                use_markers_to_optimize: functions.pcl_set_marker.is_some(),
+                virtual_key: 0,
+                id_thread: 0,
+            };
+            // SAFETY: filled options.
+            let code = unsafe { reflex(&options) };
+            REFLEX_BOOST.store(boost && code == 0, Release);
+            tracing::info!(code, boost, result = abi::result_name(code), "Streamline: Reflex configured");
+        }
+    }
     if plan.framegen {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
-        functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
-        functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
         let have = functions.dlssg_set_options.is_some()
@@ -1002,19 +1080,6 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             && functions.reflex_set_options.is_some()
             && functions.pcl_set_marker.is_some();
         if have {
-            if let Some(reflex) = functions.reflex_set_options {
-                let options = abi::ReflexOptions {
-                    base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
-                    frame_limit_us: 0,
-                    use_markers_to_optimize: false,
-                    virtual_key: 0,
-                    id_thread: 0,
-                };
-                // SAFETY: filled options.
-                let code = unsafe { reflex(&options) };
-                tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
-            }
             queue = proxied_queue(sl, device);
         }
         FG_READY.store(have && queue.is_some(), Release);
@@ -1493,15 +1558,51 @@ fn record(
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let mode = plan::pick_mode(camera.render, output, optimal_of_mode)
         .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
-    let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
-    options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
-    options.color_buffers_hdr = abi::boolean(camera.flags & plan::ffx::FFX_HIGH_DYNAMIC_RANGE != 0);
-    options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
-    // SAFETY: filled options for our viewport.
-    let code = unsafe { set_options(&viewport, &options) };
-    if code != 0 {
-        return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
+    let has_complete_gbuffer = gbuffer.iter().all(|slot| slot.is_some());
+    let decision = UPSCALER_CTRL
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.as_mut().map(|ctrl| ctrl.step(has_complete_gbuffer)));
+
+    if let Some(evict) = decision.and_then(|d| d.evict_feature) {
+        // SAFETY: Evicting inactive upscaler weights on state transition.
+        let evict_code = unsafe { (sl.free_resources)(evict, &viewport) };
+        if evict == abi::FEATURE_DLSS_RR {
+            EVICTED_RR_COUNT.fetch_add(1, Relaxed);
+        } else if evict == abi::FEATURE_DLSS {
+            EVICTED_SR_COUNT.fetch_add(1, Relaxed);
+        }
+        tracing::info!(evict, code = evict_code, "Streamline: evicted inactive upscaler weights");
+    }
+
+    let use_rr = decision.is_some_and(|d| d.active_feature == Some(abi::FEATURE_DLSS_RR))
+        && functions.dlssd_set_options.is_some();
+
+    let hdr = abi::boolean(camera.flags & plan::ffx::FFX_HIGH_DYNAMIC_RANGE != 0);
+    let auto_exp = abi::boolean(textures[EXPOSURE].is_none());
+    let pre_exp = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+
+    if use_rr && let Some(set_rr) = functions.dlssd_set_options {
+        let mut rr_opts = abi::DlssDOptions::new(mode, output, plan.asked.preset);
+        rr_opts.pre_exposure = pre_exp;
+        rr_opts.color_buffers_hdr = hdr;
+        rr_opts.use_auto_exposure = auto_exp;
+        // SAFETY: filled DlssDOptions for our viewport.
+        let code = unsafe { set_rr(&viewport, &rr_opts) };
+        if code != 0 {
+            return Err(format!("slDLSSDSetOptions: {} ({code})", abi::result_name(code)));
+        }
+    } else {
+        let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
+        options.pre_exposure = pre_exp;
+        options.color_buffers_hdr = hdr;
+        options.use_auto_exposure = auto_exp;
+        // SAFETY: filled options for our viewport.
+        let code = unsafe { set_options(&viewport, &options) };
+        if code != 0 {
+            return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
+        }
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
@@ -1543,8 +1644,9 @@ fn record(
         .collect();
     let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
+    let active_feature = if use_rr { abi::FEATURE_DLSS_RR } else { abi::FEATURE_DLSS };
     // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    let code = unsafe { (sl.evaluate_feature)(active_feature, token, inputs.as_ptr(), inputs.len() as u32, list) };
     if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
@@ -2109,4 +2211,84 @@ unsafe extern "C" fn present_error(error: *const i32) {
     // SAFETY: the error for the call.
     let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
     once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
+}
+
+/// Returns the current Ada Suite status snapshot for diagnostics / F3 panel / tests.
+pub fn ada_suite_status() -> AdaSuiteStatus {
+    let upscaler_state = UPSCALER_CTRL
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.state.label()))
+        .unwrap_or("Inactive");
+    AdaSuiteStatus {
+        upscaler_state,
+        rr_ready: DLSS_RR_READY.load(Acquire),
+        sr_ready: DLSS_READY.load(Acquire),
+        fg_ready: FG_READY.load(Acquire),
+        reflex_boost: REFLEX_BOOST.load(Acquire),
+        nis_ready: NIS_READY.load(Acquire),
+        deepdvc_ready: DEEPDVC_READY.load(Acquire),
+        nrd_ready: NRD_READY.load(Acquire),
+        evicted_rr_count: EVICTED_RR_COUNT.load(Relaxed),
+        evicted_sr_count: EVICTED_SR_COUNT.load(Relaxed),
+    }
+}
+
+/// Target DXGI swapchain color space derived from the swapchain format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapColorSpace {
+    Sdr,
+    Hdr10,
+    ScRgb,
+}
+
+impl SwapColorSpace {
+    pub fn dxgi_color_space(self) -> Common::DXGI_COLOR_SPACE_TYPE {
+        match self {
+            Self::Sdr => Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            Self::Hdr10 => Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            Self::ScRgb => Common::DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        }
+    }
+}
+
+/// Maps a raw `DXGI_FORMAT` integer to HDR10 (`24` = `R10G10B10A2_UNORM`),
+/// scRGB (`10` = `R16G16B16A16_FLOAT`), or SDR.
+pub fn color_space_for_raw_format(format: i32) -> SwapColorSpace {
+    color_space_for_format(Common::DXGI_FORMAT(format))
+}
+
+/// Maps a swapchain `DXGI_FORMAT` to HDR10 (`R10G10B10A2_UNORM`),
+/// scRGB (`R16G16B16A16_FLOAT`), or SDR.
+pub fn color_space_for_format(format: Common::DXGI_FORMAT) -> SwapColorSpace {
+    match format {
+        Common::DXGI_FORMAT_R10G10B10A2_UNORM => SwapColorSpace::Hdr10,
+        Common::DXGI_FORMAT_R16G16B16A16_FLOAT => SwapColorSpace::ScRgb,
+        _ => SwapColorSpace::Sdr,
+    }
+}
+
+/// Configures HDR10 or scRGB color space on `swap_chain` when supported by the
+/// host DXGI output.
+pub(crate) fn apply_swap_color_space(
+    swap_chain: &IDXGISwapChain3,
+    format: Common::DXGI_FORMAT,
+) -> SwapColorSpace {
+    let target = color_space_for_format(format);
+    if target == SwapColorSpace::Sdr {
+        return SwapColorSpace::Sdr;
+    }
+    let dxgi_cs = target.dxgi_color_space();
+    // SAFETY: `swap_chain` is a valid IDXGISwapChain3.
+    let support = unsafe { swap_chain.CheckColorSpaceSupport(dxgi_cs) }.unwrap_or(0);
+    let can_present = (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32) != 0;
+    if can_present {
+        // SAFETY: Output supports `dxgi_cs` for presentation.
+        if unsafe { swap_chain.SetColorSpace1(dxgi_cs) }.is_ok() {
+            tracing::info!(?target, "swapchain: HDR color space configured");
+            return target;
+        }
+    }
+    tracing::debug!(?target, support, "swapchain: HDR color space not supported on output, keeping SDR");
+    SwapColorSpace::Sdr
 }

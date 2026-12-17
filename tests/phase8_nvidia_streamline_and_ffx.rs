@@ -1,8 +1,16 @@
 #![cfg(windows)]
 
+use victory_core::sdk::{
+    SdkComponent, SdkError, default_streamline_manifest, fetch_https_verified, sha256_bytes,
+    verify_sdk_dir,
+};
+use victory_core::{PolicyError, UpscalerPreference};
 use victory_gpu::streamline::abi;
 use victory_gpu::streamline::plan::Mode;
-use victory_gpu::streamline::{COLOUR, DEPTH, GBuffer, MOTION, OUTPUT};
+use victory_gpu::streamline::{
+    COLOUR, DEPTH, GBuffer, MOTION, OUTPUT, RR_HYSTERESIS_FRAMES, SwapColorSpace,
+    UpscalerController, UpscalerState, ada_suite_status, color_space_for_raw_format,
+};
 use victory_hle::modules::fidelityfx::{
     FFX_API_DISPATCH_DESC_TYPE_UPSCALE, FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GBUFFER,
     FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RENDER_RESOLUTION_FROM_QUALITY_MODE, FFX_API_RETURN_OK,
@@ -183,4 +191,92 @@ fn gbuffer_abi_tags_and_defaults_are_valid() {
     assert_ne!(abi::BUFFER_SPECULAR_ALBEDO, 0);
     assert_ne!(abi::BUFFER_NORMAL_ROUGHNESS, 0);
     assert_ne!(abi::BUFFER_SPECULAR_HIT_DISTANCE, 0);
+}
+
+#[test]
+fn streamline_ada_abi_layouts_match_c_repr() {
+    assert_eq!(std::mem::size_of::<abi::BaseStructure>(), 8);
+    assert_eq!(std::mem::offset_of!(abi::DlssOptions, base), 0);
+    assert_eq!(std::mem::offset_of!(abi::DlssOptions, mode), 8);
+    assert_eq!(std::mem::offset_of!(abi::DlssDOptions, base), 0);
+    assert_eq!(std::mem::offset_of!(abi::DlssDOptions, mode), 8);
+    assert_eq!(std::mem::offset_of!(abi::DlssDOptions, normal_roughness_mode), 24);
+    assert_eq!(std::mem::offset_of!(abi::NisOptions, base), 0);
+    assert_eq!(std::mem::offset_of!(abi::DeepDvcOptions, base), 0);
+    assert_eq!(std::mem::offset_of!(abi::NrdOptions, base), 0);
+    assert_eq!(std::mem::offset_of!(abi::ReflexOptions, base), 0);
+    assert!(std::mem::size_of::<abi::ResourceTag>() >= 32);
+}
+
+#[test]
+fn sdk_verifier_rejects_untrusted_and_inside_game_dir() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let game_dir = temp.path().join("game");
+    let sdk_dir = temp.path().join("sdk");
+    std::fs::create_dir_all(&game_dir).expect("mkdir game");
+    std::fs::create_dir_all(&sdk_dir).expect("mkdir sdk");
+
+    let inside_game = game_dir.join("sdk");
+    let manifest = default_streamline_manifest();
+    assert!(matches!(
+        verify_sdk_dir(&inside_game, &manifest, Some(&game_dir)),
+        Err(SdkError::Policy(PolicyError::InsideGameDir { .. }))
+    ));
+
+    let fake_dll = sdk_dir.join("sl.interposer.dll");
+    std::fs::write(&fake_dll, b"MZ-unsigned").expect("write");
+
+    let mut comp = SdkComponent::new("sl.interposer.dll");
+    comp.required = true;
+    comp.expected_sha256 = Some(sha256_bytes(b"MZ-unsigned"));
+    comp.require_authenticode = true;
+    assert!(matches!(
+        verify_sdk_dir(&sdk_dir, &[comp], Some(&game_dir)),
+        Err(SdkError::UntrustedSignature { .. })
+    ));
+
+    assert!(matches!(
+        fetch_https_verified(
+            "http://insecure.example/sl.interposer.dll",
+            &sdk_dir,
+            "sl.interposer.dll",
+            Some(&game_dir),
+            None,
+            true,
+        ),
+        Err(SdkError::InsecureUrl(_))
+    ));
+}
+
+#[test]
+fn upscaler_state_machine_fallback_hysteresis_and_eviction() {
+    let mut ctrl = UpscalerController::new(UpscalerPreference::RayReconstructionAuto, true, true);
+    assert_eq!(ctrl.step(true).active_feature, Some(abi::FEATURE_DLSS_RR));
+    assert_eq!(ctrl.state, UpscalerState::ActiveRayReconstruction);
+
+    // Dropping G-Buffer triggers eviction of RR weights and 120-frame hysteresis lock.
+    let drop_decision = ctrl.step(false);
+    assert_eq!(drop_decision.active_feature, Some(abi::FEATURE_DLSS));
+    assert_eq!(drop_decision.evict_feature, Some(abi::FEATURE_DLSS_RR));
+    assert_eq!(ctrl.evicted_rr_count, 1);
+
+    for _ in 0..RR_HYSTERESIS_FRAMES {
+        let hold = ctrl.step(true);
+        assert_eq!(hold.active_feature, Some(abi::FEATURE_DLSS));
+        assert_eq!(hold.evict_feature, None);
+    }
+
+    let recover = ctrl.step(true);
+    assert_eq!(recover.active_feature, Some(abi::FEATURE_DLSS_RR));
+    assert_eq!(recover.evict_feature, Some(abi::FEATURE_DLSS));
+    assert_eq!(ctrl.evicted_sr_count, 1);
+
+    let _status = ada_suite_status();
+}
+
+#[test]
+fn swapchain_hdr10_and_scrgb_color_space_mapping() {
+    assert_eq!(color_space_for_raw_format(24), SwapColorSpace::Hdr10);
+    assert_eq!(color_space_for_raw_format(10), SwapColorSpace::ScRgb);
+    assert_eq!(color_space_for_raw_format(28), SwapColorSpace::Sdr);
 }
