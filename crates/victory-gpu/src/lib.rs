@@ -46,7 +46,7 @@ pub mod framelog;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
-mod streamline;
+pub mod streamline;
 #[cfg(windows)]
 mod save_share;
 #[cfg(windows)]

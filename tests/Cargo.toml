@@ -41,6 +41,10 @@ path = "phase6_profile_and_policy.rs"
 name = "phase7_thin_submit_and_wait"
 path = "phase7_thin_submit_and_wait.rs"
 
+[[test]]
+name = "phase8_nvidia_streamline_and_ffx"
+path = "phase8_nvidia_streamline_and_ffx.rs"
+
 [dependencies]
 victory-core.workspace = true
 victory-gpu.workspace = true

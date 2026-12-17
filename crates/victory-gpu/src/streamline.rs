@@ -33,7 +33,7 @@
 // are wired into the live pipeline in Tasks 03 and 04.
 #![allow(dead_code)]
 
-pub(crate) mod abi;
+pub mod abi;
 pub mod plan;
 
 pub use plan::Mode;
@@ -173,6 +173,53 @@ pub struct Available {
     pub fsr_framegen: bool,
 }
 
+/// Optional G-Buffer inputs for DLSS Ray Reconstruction (`sl.dlss_d`) / NRD.
+#[derive(Clone, Copy, Debug)]
+pub struct GBuffer {
+    pub diffuse_albedo: (*const Object, u32),
+    pub specular_albedo: (*const Object, u32),
+    pub normal_roughness: (*const Object, u32),
+    pub specular_hit_distance: (*const Object, u32),
+}
+
+impl Default for GBuffer {
+    fn default() -> Self {
+        Self {
+            diffuse_albedo: (std::ptr::null(), 0),
+            specular_albedo: (std::ptr::null(), 0),
+            normal_roughness: (std::ptr::null(), 0),
+            specular_hit_distance: (std::ptr::null(), 0),
+        }
+    }
+}
+
+impl GBuffer {
+    /// Returns true if any G-Buffer resource is bound.
+    pub fn any(&self) -> bool {
+        !self.diffuse_albedo.0.is_null()
+            || !self.specular_albedo.0.is_null()
+            || !self.normal_roughness.0.is_null()
+            || !self.specular_hit_distance.0.is_null()
+    }
+
+    /// Returns true if all required Ray Reconstruction G-Buffer targets are bound.
+    pub fn has_complete_rr(&self) -> bool {
+        !self.diffuse_albedo.0.is_null()
+            && !self.specular_albedo.0.is_null()
+            && !self.normal_roughness.0.is_null()
+            && !self.specular_hit_distance.0.is_null()
+    }
+
+    fn as_array(&self) -> [(*const Object, u32); 4] {
+        [
+            self.diffuse_albedo,
+            self.specular_albedo,
+            self.normal_roughness,
+            self.specular_hit_distance,
+        ]
+    }
+}
+
 /// One upscaling the title asked for: a FidelityFX `ffxDispatch` of an
 /// upscale, in its own terms (`victory_hle::modules::fidelityfx` reads it).
 #[derive(Clone, Copy, Debug)]
@@ -185,6 +232,8 @@ pub struct Upscale {
     /// and composition mask, output: the title's resource (null if none) and
     /// the FidelityFX state it is in.
     pub resources: [(*const Object, u32); 7],
+    /// Optional G-Buffer targets for Ray Reconstruction (`sl.dlss_d`).
+    pub gbuffer: GBuffer,
     pub camera: plan::Camera,
     pub pre_exposure: f32,
     pub frame_ms: f32,
@@ -1188,6 +1237,8 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     else {
         return;
     };
+    host.keep_texture(depth.clone());
+    host.keep_texture(motion.clone());
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
     pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
@@ -1312,7 +1363,27 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    let mut gbuffer: GBufferTextures = Default::default();
+    if up.gbuffer.any() {
+        for (slot, &(resource, state)) in up.gbuffer.as_array().iter().enumerate() {
+            if resource.is_null() {
+                continue;
+            }
+            if crate::external::prepare_input(host, resource).is_none() {
+                continue;
+            }
+            let wanted = plan::input_state(state);
+            if let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted)
+                && legal == wanted
+            {
+                gbuffer[slot] = Some((texture, legal));
+            }
+        }
+        if gbuffer.iter().all(Option::is_some) {
+            GBUFFER_CAPTURED_FRAMES.fetch_add(1, Relaxed);
+        }
+    }
+    let recorded = match record(host.list.as_raw(), &textures, &gbuffer, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
@@ -1348,6 +1419,15 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
 /// Colour, depth, motion vectors, exposure, reactive mask, (transparency),
 /// output: the host textures DLSS is given and the states they are in.
 type Textures = [Option<(ID3D12Resource, u32)>; 7];
+/// DiffuseAlbedo, SpecularAlbedo, NormalRoughness, SpecularHitDistance.
+type GBufferTextures = [Option<(ID3D12Resource, u32)>; 4];
+
+static GBUFFER_CAPTURED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of frames where a complete Ray Reconstruction G-Buffer set was captured.
+pub fn gbuffer_captured_frames() -> u64 {
+    GBUFFER_CAPTURED_FRAMES.load(Relaxed)
+}
 
 fn formats(textures: &Textures) -> Vec<i32> {
     textures
@@ -1374,7 +1454,14 @@ struct Recorded {
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+fn record(
+    list: *mut c_void,
+    textures: &Textures,
+    gbuffer: &GBufferTextures,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1439,6 +1526,17 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
             textures[i].as_ref().map(|(t, state)| (abi::Resource::texture(t.as_raw(), *state), kind, size))
         })
         .collect();
+    let gbuffer_kinds = [
+        (0, abi::BUFFER_DIFFUSE_ALBEDO),
+        (1, abi::BUFFER_SPECULAR_ALBEDO),
+        (2, abi::BUFFER_NORMAL_ROUGHNESS),
+        (3, abi::BUFFER_SPECULAR_HIT_DISTANCE),
+    ];
+    for (slot, kind) in gbuffer_kinds {
+        if let Some((t, state)) = gbuffer[slot].as_ref() {
+            resources.push((abi::Resource::texture(t.as_raw(), *state), kind, camera.render));
+        }
+    }
     let mut tags: Vec<abi::ResourceTag> = resources
         .iter_mut()
         .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_EVALUATE, abi::Extent::sized(*size)))

@@ -35,6 +35,8 @@ pub const FEATURE_DLSS_G: u32 = 0x00000002;
 pub const FEATURE_REFLEX: u32 = 0x00000003;
 pub const FEATURE_NRD: u32 = 0x00000004;
 pub const FEATURE_PCL: u32 = 0x00000005;
+// [INCERTEZA-3]: verify exact Streamline 2.14 feature/buffer IDs against signed SDK headers in Task 04.
+pub const FEATURE_DLSS_RR: u32 = 0x00000006;
 
 // From sl_constants.h
 pub const DLSSG_ON: u32 = 1;
@@ -60,6 +62,11 @@ pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 5;
 pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 6;
 pub const BUFFER_HUDLESS_COLOR: u32 = 7;
 pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 8;
+// [INCERTEZA-3]: G-Buffer tags for DLSS Ray Reconstruction (sl.dlss_d) / NRD; verify against Streamline 2.14 headers in Task 04.
+pub const BUFFER_DIFFUSE_ALBEDO: u32 = 29;
+pub const BUFFER_SPECULAR_ALBEDO: u32 = 30;
+pub const BUFFER_NORMAL_ROUGHNESS: u32 = 31;
+pub const BUFFER_SPECULAR_HIT_DISTANCE: u32 = 37;
 
 pub const VALID_UNTIL_EVALUATE: u32 = 1;
 pub const VALID_UNTIL_PRESENT: u32 = 2;
@@ -206,6 +213,7 @@ impl Extent {
     pub fn sized(size: [u32; 2]) -> Self {
         Self { base: BaseStructure::new(EXTENT, 1), width: size[0], height: size[1], depth: 1 }
     }
+    #[allow(clippy::should_implement_trait)]
     pub fn default() -> Self {
         Self { base: BaseStructure::new(EXTENT, 1), ..Default::default() }
     }

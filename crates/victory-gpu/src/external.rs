@@ -20,6 +20,7 @@ use crate::object::This;
 pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
     let texture_arc = crate::resource::host_copy(resource)?;
     let texture = texture_arc.texture.clone();
+    list.keep_texture(texture_arc);
     crate::list::ensure_state(list, resource, state);
     let state = crate::host::legal_state(&texture, state);
     Some((texture, state))
